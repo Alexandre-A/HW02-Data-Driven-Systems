@@ -1,11 +1,10 @@
-"""Access to RustFS (S3)."""
-import boto3
-from botocore.exceptions import ClientError
-
+"""Access to RustFS (S3). boto3 is imported on first use: it is slow to import and most commands never need it."""
 from lakehouse.config import settings
 
 
 def s3_client():
+    import boto3
+
     return boto3.client(
         "s3",
         endpoint_url=settings.s3_endpoint,
@@ -15,8 +14,23 @@ def s3_client():
     )
 
 
+def delta_options() -> dict:
+    """Storage options for deltalake (delta-rs) on RustFS.
+    Unsafe rename is fine: the middleware is the only writer of the Delta tables."""
+    return {
+        "AWS_ENDPOINT_URL": settings.s3_endpoint,
+        "AWS_ACCESS_KEY_ID": settings.s3_access_key,
+        "AWS_SECRET_ACCESS_KEY": settings.s3_secret_key,
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+    }
+
+
 def ensure_bucket(name: str = settings.bucket) -> bool:
     """Create the bucket if it does not exist. Returns True if it was created."""
+    from botocore.exceptions import ClientError
+
     s3 = s3_client()
     try:
         s3.head_bucket(Bucket=name)

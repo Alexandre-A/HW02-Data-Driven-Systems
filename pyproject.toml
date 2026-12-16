@@ -4,10 +4,12 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.45.0",
+    "deltalake>=1.7.0",
     "duckdb>=2.0.1",
     "numpy>=2.5.5",
     "openpyxl>=3.1.5",
     "psycopg[binary]>=3.3.10",
+    "pyarrow>=26.0.1",
     "pypdf>=7.4.0",
     "python-dotenv>=1.2.4",
     "reportlab>=5.1.3",

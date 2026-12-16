@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import duckdb
 
 from datagen.generate import make_file
-from lakehouse.bronze import register_bronze_views
+from lakehouse.bronze import prepare, register_bronze_views
 
 DAY = "arrival_date=2026-12-16"
 NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
@@ -19,8 +19,9 @@ def lake(tmp_path, specs):
         path = tmp_path / key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(make_file(source, fmt, rng, 2, NOW, tenant))
-        files.append((source, fmt, key))
+        files.append((source, "public" if tenant is None else tenant, fmt, key, "registered"))
     con = duckdb.connect()
+    prepare(con)
     register_bronze_views(con, str(tmp_path), files)
     return con
 
@@ -57,5 +58,6 @@ def test_every_format_in_one_select_and_a_pdf_csv_join(tmp_path):
 
 def test_unknown_formats_are_skipped(tmp_path):
     con = duckdb.connect()
-    register_bronze_views(con, str(tmp_path), [("misc", "docx", "raw/public/misc/arrival_date=2026-12-16/x.docx")])
+    register_bronze_views(con, str(tmp_path),
+                          [("misc", "public", "docx", "raw/public/misc/arrival_date=2026-12-16/x.docx", "registered")])
     assert con.execute("SELECT count(*) FROM duckdb_views() WHERE view_name = 'bronze_misc'").fetchone()[0] == 0

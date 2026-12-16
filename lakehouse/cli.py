@@ -1,13 +1,8 @@
-"""Project CLI: `uv run lake --help`."""
-import random
+"""Project CLI: `uv run lake --help`.
 
+Heavy libraries are imported inside the commands that need them, so each command starts fast."""
 import typer
 
-from datagen import generate
-
-from lakehouse import bronze, ops, storage
-from lakehouse.arrival import watcher
-from lakehouse.middleware import monitor
 from lakehouse.config import settings
 
 app = typer.Typer(no_args_is_help=True, help="Multi-tenant lakehouse: platform commands.")
@@ -16,6 +11,8 @@ app = typer.Typer(no_args_is_help=True, help="Multi-tenant lakehouse: platform c
 @app.command()
 def up() -> None:
     """Create the bucket and apply the ops schema in Postgres (safe to run repeatedly)."""
+    from lakehouse import ops, storage
+
     created = storage.ensure_bucket()
     typer.echo(f"bucket '{settings.bucket}': {'created' if created else 'already exists'}")
     storage.notify_on_raw()
@@ -26,14 +23,19 @@ def up() -> None:
 
 @app.command()
 def datagen(
-    source: str = typer.Argument(..., help=f"One of: {', '.join(generate.SOURCES)}."),
-    fmt: str = typer.Option("jsonl", "--format", help=f"One of: {', '.join(generate.FORMATS)}."),
+    source: str = typer.Argument(..., help="One of: news, pageviews, kpis, contracts."),
+    fmt: str = typer.Option("jsonl", "--format", help="One of: jsonl, csv, parquet, xlsx, pdf."),
     files: int = typer.Option(1, help="How many files to drop."),
     rows: int = typer.Option(20, help="Rows per file."),
     tenant: str = typer.Option(None, help="Tenant for private sources (default: every tenant)."),
     seed: int = typer.Option(None, help="Random seed, for repeatable data."),
 ) -> None:
     """Drop synthetic files of a source, in any format, into raw/."""
+    import random
+
+    from datagen import generate
+    from lakehouse import storage
+
     rng = random.Random(seed)
     if source in generate.PRIVATE_SOURCES:
         tenants = [tenant] if tenant else list(generate.SPONSORS)
@@ -50,17 +52,17 @@ def datagen(
 @app.command()
 def watch() -> None:
     """Register new files that land in raw/ (no conversion), as RustFS reports them."""
+    from lakehouse.arrival import watcher
+
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
     watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
 
 
-@app.command()
-def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "SELECT * FROM bronze_news LIMIT 5".')) -> None:
-    """Run SQL directly over the raw files: one view, bronze_<source>, per registered source.
+def run_sql(con, sql: str) -> None:
+    """Run one query, log its duration in ops.query_log (the middleware's latency signal) and show it."""
+    from lakehouse.middleware import monitor
 
-    Each run is timed and logged in ops.query_log (the middleware's latency signal).
-    """
-    con = bronze.connect()
+    con.execute("DROP TABLE IF EXISTS _result")
     try:
         # run once into a temp table, so the timing is the query and showing it doesn't run it again
         _, ms = monitor.timed(lambda: con.execute(f"CREATE TEMP TABLE _result AS {sql}"))
@@ -68,22 +70,94 @@ def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "
         monitor.log_query(sql, 0, ok=False)
         raise
     monitor.log_query(sql, ms, ok=True)
-    result = con.sql("FROM _result")
-    result.show(max_width=200)
+    con.sql("FROM _result").show(max_width=200)
     typer.echo(f"{con.sql('SELECT count(*) FROM _result').fetchall()[0][0]} rows in {ms:.0f} ms")
+
+
+@app.command()
+def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "SELECT * FROM bronze_news LIMIT 5".')) -> None:
+    """Run one SQL query over the lake: one view, bronze_<source>, per registered source."""
+    from lakehouse import bronze
+
+    run_sql(bronze.connect(), sql)
+
+
+@app.command()
+def shell() -> None:
+    """Interactive SQL over the lake. Starts once, then each query only costs its own run.
+
+    Views are rebuilt only when the registry changed, so new and compacted files still show up straight away.
+    Besides SQL: .status, .compact <source> <zone> <YYYY-MM-DD>, .quit
+    """
+    from lakehouse import bronze
+
+    con, registry = bronze.duck(), None
+    typer.echo("lake shell: one SQL query per line; .status, .compact <source> <zone> <day>, .quit")
+    while True:
+        try:
+            line = input("lake> ").strip().rstrip(";")
+        except EOFError:
+            break
+        if line in (".quit", ".exit"):
+            break
+        try:
+            if not line:
+                continue
+            elif line == ".status":
+                show_status(60)
+            elif line.startswith(".compact"):
+                _, source, zone, day = line.split()
+                compact_partition(con, source, zone, day)
+            else:
+                registry = bronze.refresh(con, registry)
+                run_sql(con, line)
+        except Exception as e:  # a bad query must not end the session
+            typer.echo(f"error: {e}")
+
 
 middleware = typer.Typer(no_args_is_help=True, help="Compaction middleware.")
 app.add_typer(middleware, name="middleware")
 
 
-@middleware.command()
-def status(minutes: int = typer.Option(60, help="Latency window, in minutes.")) -> None:
-    """Show each raw partition (files, size) and each source's query latency."""
+def show_status(minutes: int) -> None:
+    from lakehouse.middleware import monitor
+
     lat = monitor.latency(minutes)
-    typer.echo(f"{'source':<11} {'zone':<8} {'arrival':<11} {'files':>6} {'total':>10} {'avg':>9}"
-               f"   queries/{minutes}m  p95")
-    for source, zone, day, files, total, avg in monitor.partitions():
+    typer.echo(f"{'source':<11} {'zone':<8} {'arrival':<11} {'raw files':>9} {'raw total':>10} {'raw avg':>9}"
+               f" {'compacted':>9}   queries/{minutes}m  p95")
+    for source, zone, day, files, total, avg, compacted in monitor.partitions():
         n, p95 = lat.get(source, (0, None))
         p95_txt = f"{p95:,.0f} ms" if p95 is not None else "-"
-        typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>6} {total / 1024:>8.1f}KB {avg / 1024:>7.1f}KB"
-                   f"   {n:>10}  {p95_txt}")
+        typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>9} {total / 1024:>8.1f}KB {avg / 1024:>7.1f}KB"
+                   f" {compacted:>9}   {n:>10}  {p95_txt}")
+
+
+def compact_partition(con, source: str, zone: str, day: str) -> None:
+    from datetime import date
+
+    from lakehouse import bronze, ops, storage
+    from lakehouse.middleware import compact as compaction
+
+    root = f"s3://{settings.bucket}"
+    with ops.connect() as pg:
+        n, version = compaction.compact(con, pg, root, source, zone, date.fromisoformat(day), storage.delta_options())
+    typer.echo(f"{n} file(s) compacted" +
+               (f" into {bronze.optimized_uri(root, zone, source)} (version {version})" if n else ""))
+
+
+@middleware.command()
+def status(minutes: int = typer.Option(60, help="Latency window, in minutes.")) -> None:
+    """Show each partition (raw files still read in their own format, files already compacted) and query latency."""
+    show_status(minutes)
+
+
+@middleware.command()
+def compact(
+    source: str = typer.Argument(..., help="Source, e.g. news."),
+    zone: str = typer.Argument(..., help="public, or a tenant id."),
+    day: str = typer.Argument(..., help="Arrival date, YYYY-MM-DD."),
+) -> None:
+    """Compact one partition's raw files into its Delta table (by hand; `run` will do it automatically)."""
+    from lakehouse import bronze
+
+    compact_partition(bronze.duck(), source, zone, day)
