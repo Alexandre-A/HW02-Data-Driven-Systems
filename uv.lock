@@ -75,7 +75,7 @@ wheels = [
 [[package]]
 name = "hw02-lakehouse"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "duckdb" },
