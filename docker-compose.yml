@@ -11,6 +11,15 @@ services:
       RUSTFS_CONSOLE_ENABLE: "true"
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      # Event notifications: RustFS POSTs each new object to `lake watch`, which runs on the host.
+      RUSTFS_NOTIFY_ENABLE: "true"
+      RUSTFS_NOTIFY_WEBHOOK_ENABLE_PRIMARY: "on"
+      RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_PRIMARY: http://${WEBHOOK_HOST:-host.docker.internal}:${WEBHOOK_PORT:-3020}/webhook
+      RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY: /tmp/rustfs-events
+      # RustFS only calls outbound targets on this allowlist.
+      RUSTFS_OUTBOUND_ALLOW_ORIGINS: http://${WEBHOOK_HOST:-host.docker.internal}:${WEBHOOK_PORT:-3020}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - rustfs-data:/data
     restart: unless-stopped
@@ -25,10 +34,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-lake}
     volumes:
       - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lake} -d ${POSTGRES_DB:-lake}"]
-      interval: 5s
-      retries: 10
     restart: unless-stopped
 
 volumes:

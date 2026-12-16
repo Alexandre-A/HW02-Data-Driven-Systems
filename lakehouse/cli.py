@@ -6,9 +6,10 @@ import typer
 from datagen import generate
 
 from lakehouse import ops, storage
+from lakehouse.arrival import watcher
 from lakehouse.config import settings
 
-app = typer.Typer(no_args_is_help=True)
+app = typer.Typer(no_args_is_help=True, help="Multi-tenant lakehouse: platform commands.")
 
 
 @app.command()
@@ -16,6 +17,8 @@ def up() -> None:
     """Create the bucket and apply the ops schema in Postgres (safe to run repeatedly)."""
     created = storage.ensure_bucket()
     typer.echo(f"bucket '{settings.bucket}': {'created' if created else 'already exists'}")
+    storage.notify_on_raw()
+    typer.echo("webhook: RustFS will report new objects under raw/")
     ops.apply_schema()
     typer.echo("ops schema: applied")
 
@@ -39,6 +42,8 @@ def datagen(
         typer.echo(key)
 
 
-@app.callback()
-def main() -> None:
-    """Multi-tenant lakehouse: platform commands."""
+@app.command()
+def watch() -> None:
+    """Register new files that land in raw/ (no conversion), as RustFS reports them."""
+    typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
+    watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))

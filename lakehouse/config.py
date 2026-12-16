@@ -13,6 +13,7 @@ class Settings:
     s3_access_key: str = os.getenv("RUSTFS_ACCESS_KEY", "")
     s3_secret_key: str = os.getenv("RUSTFS_SECRET_KEY", "")
     bucket: str = os.getenv("LAKE_BUCKET", "lake")
+    webhook_port: int = int(os.getenv("WEBHOOK_PORT", "3020"))
     pg_dsn: str = (
         f"host=localhost port={os.getenv('POSTGRES_PORT', '5432')} "
         f"user={os.getenv('POSTGRES_USER', 'lake')} password={os.getenv('POSTGRES_PASSWORD', 'lake-dev')} "
