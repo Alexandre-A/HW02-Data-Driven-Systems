@@ -1,1 +1,120 @@
-# HW02-Data-Driven-Systems
+# HW02 – Multi-tenant lakehouse (Person 1: the platform)
+
+## Requirements
+
+- Docker or Podman, with compose
+- [uv](https://docs.astral.sh/uv/) 
+
+## Setup (once)
+
+```bash
+cp .env.example .env      # Podman users: read the WEBHOOK_HOST note in it
+uv sync
+```
+
+## Run
+
+```bash
+./run.sh
+```
+
+Starts RustFS and Postgres, prepares them (`lake up`), then runs the watcher and the middleware
+in this one terminal, each line prefixed `[watch]` or `[middleware]`. **Ctrl+C stops everything**,
+containers included; the data stays in their volumes.
+
+Use a second terminal for the rest:
+
+```bash
+uv run lake datagen news --files 200 --rows 5    # drop files
+uv run lake shell                                # query them
+```
+
+Without `run.sh`, run each piece yourself: `docker compose up -d`, `uv run lake up`,
+`uv run lake watch`, `uv run lake middleware run`.
+
+## Commands
+
+Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
+
+| Command | What it does |
+|---|---|
+| `lake up` | Creates the bucket, subscribes the webhook to `raw/`, applies `ops/schema.sql`. Safe to repeat. |
+| `lake datagen SOURCE [--format F] [--files N] [--rows N] [--tenant T]` | Drops synthetic files into `raw/`. Any source in any format. |
+| `lake watch` | Registers every file that lands in `raw/` (RustFS webhook). Catches up on start. |
+| `lake query "SQL"` | Runs one query over the `bronze_<source>` views. |
+| `lake shell` | Interactive SQL. Also `.status`, `.compact <source> <zone> <day>`, `.quit`. |
+| `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95. |
+| `lake middleware compact SOURCE ZONE DAY` | Compacts one partition by hand. |
+| `lake middleware run [--once] [--dry-run]` | Compacts automatically, by the policy below. |
+
+Sources: `news`, `pageviews` (public); `kpis`, `contracts` (private, per tenant: `nike`, `adidas`).
+Formats: `jsonl`, `csv`, `parquet`, `xlsx`, `pdf`.
+
+## How it works
+
+### Arrival
+
+A file's **folder** says what it is: `raw/public/news/…` or `raw/private/tenant_id=nike/kpis/…`.
+Its **extension** says how to read it. RustFS calls `lake watch` for each new object, which
+records it in `ops.file_registry` (zone, source, format, size, arrival date). Nothing is
+converted or moved.
+
+### Reading (bronze)
+
+There is one view per source, `bronze_<source>`, built from the registry. A source can mix formats;
+each format has its reader (`lakehouse/bronze.py`, `READERS`):
+
+| Format | Read by |
+|---|---|
+| jsonl, json, csv, parquet | DuckDB directly, many files at once |
+| xlsx | DuckDB's `read_xlsx`, one file at a time |
+| pdf | DuckDB fetches the bytes (`read_blob`); our `pdf_text()` parses them at query time |
+
+Every view adds `arrival_date`, `tenant_id` (NULL for public data), `visibility` and
+`_source_file` (always the original file in `raw/`). Schemas are **read, not stored**: columns
+are the union of all files' columns (`UNION ALL BY NAME`).
+
+Query times shown (and logged to `ops.query_log`) include building the views, because opening
+every raw file to learn its columns is part of what reading raw files costs:
+`5 rows in 1,104 ms (views 740 + query 364)`.
+
+### Compaction
+
+`compact(source, zone, day)`:
+
+1. reads the partition's raw files and appends them to the Delta table
+   `optimized/<zone>/<source>` (partitioned by `arrival_date`) in **one atomic commit**;
+2. only then marks those files `compacted` in the registry, in one Postgres transaction.
+
+Each view joins *raw files still `registered`* with *Delta rows whose `_source_file` is
+`compacted`*, from one registry read, so a file is read from exactly one place. Raw files are
+never moved or deleted, so a query that started before the swap still finishes. Each zone has
+its own Delta table: tenants are never mixed.
+
+### Policy (`lake middleware run`)
+
+A partition is compacted when all four hold. Thresholds come from `.env`:
+
+| Condition | Variables | Default |
+|---|---|---|
+| **used**: its source was queried recently | `COMPACT_MIN_QUERIES` in `COMPACT_WINDOW_MIN` min | 1 in 60 min |
+| **slow**: those queries' p95 | `COMPACT_MIN_P95_MS` | 500 ms |
+| **fragmented**: many small raw files | `COMPACT_MIN_FILES`, `COMPACT_MAX_AVG_KB` | 20, avg < 1024 KB |
+| **closed**: no new file for a while | `COMPACT_QUIET_MIN` | 5 min |
+| how often it checks | `COMPACT_INTERVAL_S` | 30 s |
+
+Each decision is printed with its reasons, e.g.
+`compact  kpis/nike/2026-12-16: queries 3>=1, p95 2,260>=500ms, files 21>=20, avg 4.9<1024KB, quiet 12>=5min`.
+
+For a quick demo, lower them on the command line:
+
+```bash
+COMPACT_WINDOW_MIN=5 COMPACT_MIN_P95_MS=200 COMPACT_QUIET_MIN=0.5 COMPACT_INTERVAL_S=5 uv run lake middleware run
+```
+
+## Tests
+
+```bash
+uv run pytest
+```
+They run on local folders, without RustFS or Postgres.

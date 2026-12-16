@@ -55,7 +55,10 @@ def watch() -> None:
     from lakehouse.arrival import watcher
 
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
-    watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
+    try:
+        watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
+    except KeyboardInterrupt:
+        typer.echo("watch stopped")
 
 
 def run_sql(con, sql: str, built: dict) -> dict:
@@ -200,4 +203,8 @@ def run(
                 compact_partition(con, d.source, d.zone, str(d.day))
         if once:
             break
-        time.sleep(s.compact_interval_s)
+        try:
+            time.sleep(s.compact_interval_s)
+        except KeyboardInterrupt:
+            typer.echo("middleware stopped")
+            break
