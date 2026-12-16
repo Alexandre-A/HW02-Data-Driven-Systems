@@ -1,4 +1,4 @@
-"""What the middleware looks at: how fragmented each partition is, and how slow queries are."""
+"""What the middleware looks at: how fragmented each partition is (raw files and Delta files), and how slow queries are."""
 import re
 import time
 
@@ -52,3 +52,25 @@ def latency(minutes: int) -> dict[str, tuple]:
             GROUP BY s
         """, (minutes,)).fetchall()
     return {s: (n, p95) for s, n, p95 in rows}
+
+
+def delta_partitions(root: str, storage_options: dict | None = None) -> list[tuple]:
+    """(source, zone, arrival_date, files, bytes) of the live files of every Delta table, per partition."""
+    import pyarrow as pa
+    from deltalake import DeltaTable
+
+    from lakehouse import bronze
+
+    with ops.connect() as con:
+        tables = con.execute("SELECT DISTINCT source, zone FROM ops.file_registry WHERE status = 'compacted' "
+                             "ORDER BY source, zone").fetchall()
+    out = []
+    for source, zone in tables:
+        actions = pa.table(DeltaTable(bronze.optimized_uri(root, zone, source), storage_options=storage_options)
+                           .get_add_actions(flatten=True))
+        per_day = {}
+        for day, size in zip(actions.column("partition.arrival_date").to_pylist(), actions.column("size_bytes").to_pylist()):
+            files, total = per_day.get(day, (0, 0))
+            per_day[day] = (files + 1, total + size)
+        out += [(source, zone, day, files, total) for day, (files, total) in sorted(per_day.items())]
+    return out

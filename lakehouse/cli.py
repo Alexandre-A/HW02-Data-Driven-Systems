@@ -98,12 +98,12 @@ def shell() -> None:
     """Interactive SQL over the lake. Starts once, then each query only costs its own run.
 
     A view is rebuilt only when its source's files changed, so new and compacted files still show up straight away.
-    Besides SQL: .status, .compact <source> <zone> <YYYY-MM-DD>, .quit
+    Besides SQL: .status, .compact / .optimize <source> <zone> <YYYY-MM-DD>, .quit
     """
     from lakehouse import bronze
 
     con, built = bronze.duck(), {}
-    typer.echo(f"lake shell {identity_line()}: one SQL query per line; .status, .compact <source> <zone> <day>, .quit")
+    typer.echo(f"lake shell {identity_line()}: one SQL query per line; .status, .compact|.optimize <source> <zone> <day>, .quit")
     while True:
         try:
             line = input("lake> ").strip().rstrip(";")
@@ -119,6 +119,9 @@ def shell() -> None:
             elif line.startswith(".compact"):
                 _, source, zone, day = line.split()
                 compact_partition(con, source, zone, day)
+            elif line.startswith(".optimize"):
+                _, source, zone, day = line.split()
+                optimize_partition(source, zone, day)
             else:
                 built = run_sql(con, line, built)
         except Exception as e:  # a bad query must not end the session
@@ -130,6 +133,7 @@ app.add_typer(middleware, name="middleware")
 
 
 def show_status(minutes: int) -> None:
+    from lakehouse import storage
     from lakehouse.middleware import monitor
 
     lat = monitor.latency(minutes)
@@ -140,6 +144,11 @@ def show_status(minutes: int) -> None:
         p95_txt = f"{p95:,.0f} ms" if p95 is not None else "-"
         typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>9} {total / 1024:>8.1f}KB {avg / 1024:>7.1f}KB"
                    f" {compacted:>9}   {n:>10}  {p95_txt}")
+    delta = monitor.delta_partitions(f"s3://{settings.bucket}", storage.delta_options())
+    if delta:
+        typer.echo(f"\n{'delta':<11} {'zone':<8} {'arrival':<11} {'files':>9} {'total':>10} {'avg':>9}")
+        for source, zone, day, files, total in delta:
+            typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>9} {total / 1024:>8.1f}KB {total / files / 1024:>7.1f}KB")
 
 
 def compact_partition(con, source: str, zone: str, day: str) -> None:
@@ -153,6 +162,19 @@ def compact_partition(con, source: str, zone: str, day: str) -> None:
         n, version = compaction.compact(con, pg, root, source, zone, date.fromisoformat(day), storage.delta_options())
     typer.echo(f"{n} file(s) compacted" +
                (f" into {bronze.optimized_uri(root, zone, source)} (version {version})" if n else ""))
+
+
+def optimize_partition(source: str, zone: str, day: str) -> None:
+    from datetime import date
+
+    from lakehouse import ops, storage
+    from lakehouse.middleware import compact as compaction
+
+    with ops.connect() as pg:
+        removed, added, version = compaction.optimize(pg, f"s3://{settings.bucket}", source, zone,
+                                                      date.fromisoformat(day), storage.delta_options())
+    typer.echo(f"{removed} Delta file(s) rewritten into {added} (version {version}); "
+               f"the old ones are deleted by vacuum after {settings.compact_vacuum_hours}h")
 
 
 @middleware.command()
@@ -174,21 +196,35 @@ def compact(
 
 
 @middleware.command()
+def optimize(
+    source: str = typer.Argument(..., help="Source, e.g. news."),
+    zone: str = typer.Argument(..., help="public, or a tenant id."),
+    day: str = typer.Argument(..., help="Arrival date, YYYY-MM-DD."),
+) -> None:
+    """Rewrite one partition of a Delta table into one file (by hand; `run` does it automatically)."""
+    optimize_partition(source, zone, day)
+
+
+@middleware.command()
 def run(
     once: bool = typer.Option(False, "--once", help="Check a single time and exit."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Only say what would be compacted."),
 ) -> None:
-    """Compact partitions automatically, by the policy in lakehouse/middleware/policy.py (thresholds: COMPACT_* in .env)."""
+    """Compact partitions automatically, by the policy in lakehouse/middleware/policy.py (thresholds: COMPACT_* in .env).
+    Then optimize fragmented Delta partitions, and vacuum the Delta files no recent version uses."""
     import time
     from datetime import datetime, timezone
 
-    from lakehouse import bronze
+    from lakehouse import bronze, storage
+    from lakehouse.middleware import compact as compaction
     from lakehouse.middleware import monitor, policy
 
     s = settings
     typer.echo(f"policy: queries>={s.compact_min_queries} in {s.compact_window_min}min, p95>={s.compact_min_p95_ms:g}ms, "
                f"files>={s.compact_min_files}, avg<{s.compact_max_avg_kb:g}KB, quiet>={s.compact_quiet_min:g}min; "
+               f"optimize delta files>={s.compact_delta_min_files}, vacuum after {s.compact_vacuum_hours}h; "
                f"every {s.compact_interval_s:g}s")
+    root = f"s3://{s.bucket}"
     con = None
     while True:
         decisions = policy.decide(monitor.partitions(), monitor.latency(s.compact_window_min), s,
@@ -203,6 +239,20 @@ def run(
             if not dry_run:
                 con = con or bronze.duck()
                 compact_partition(con, d.source, d.zone, str(d.day))
+        delta = monitor.delta_partitions(root, storage.delta_options())
+        for d in policy.decide_optimize(delta, s):
+            name = f"{d.source}/{d.zone}/{d.day}"
+            if not d.compact:
+                if once or dry_run:
+                    typer.echo(f"skip     delta {name}: {d.why}")
+                continue
+            typer.echo(f"{'would optimize' if dry_run else 'optimize'} delta {name}: {d.why}")
+            if not dry_run:
+                optimize_partition(d.source, d.zone, str(d.day))
+        if not dry_run:
+            for source, zone in sorted({(p[0], p[1]) for p in delta}):
+                if n := compaction.vacuum(root, source, zone, s.compact_vacuum_hours, storage.delta_options()):
+                    typer.echo(f"vacuum   delta {source}/{zone}: {n} old file(s) deleted")
         if once:
             break
         try:

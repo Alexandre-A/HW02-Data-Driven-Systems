@@ -33,5 +33,15 @@ CREATE TABLE IF NOT EXISTS ops.tenants (
 ALTER TABLE ops.tenants DROP COLUMN IF EXISTS storage_secret_enc;   -- older versions kept it, encrypted
 ALTER TABLE ops.tenants ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ;
 
+-- Current version of each Delta table (optimized/<zone>/<source>): the bronze views reopen a table
+-- when it changes (a compaction or an optimize).
+CREATE TABLE IF NOT EXISTS ops.delta_tables (
+    source      TEXT NOT NULL,
+    zone        TEXT NOT NULL,
+    version     BIGINT NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source, zone)
+);
+
 -- Identity is the storage key (see lakehouse/tenants.py): no users table.
 DROP TABLE IF EXISTS ops.users;

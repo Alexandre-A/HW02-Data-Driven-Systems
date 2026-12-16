@@ -42,10 +42,11 @@ Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
 | `lake datagen SOURCE [--format F] [--files N] [--rows N] [--tenant T]` | Drops synthetic files into `raw/`. Any source in any format. |
 | `lake watch` | Registers every file that lands in `raw/` (RustFS webhook). Catches up on start. |
 | `lake query "SQL"` | Runs one query over the `bronze_<source>` views. |
-| `lake shell` | Interactive SQL. Also `.status`, `.compact <source> <zone> <day>`, `.quit`. |
-| `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95. |
-| `lake middleware compact SOURCE ZONE DAY` | Compacts one partition by hand. |
-| `lake middleware run [--once] [--dry-run]` | Compacts automatically, by the policy below. |
+| `lake shell` | Interactive SQL. Also `.status`, `.compact` / `.optimize <source> <zone> <day>`, `.quit`. |
+| `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95; Delta files per partition. |
+| `lake middleware compact SOURCE ZONE DAY` | Compacts one partition's raw files into Delta, by hand. |
+| `lake middleware optimize SOURCE ZONE DAY` | Rewrites one Delta partition into one file, by hand. |
+| `lake middleware run [--once] [--dry-run]` | Compacts, optimizes and vacuums automatically, by the policy below. |
 | `lake tenants add T` / `key T` / `list` | Creates a tenant; its secret goes to the clipboard (`--show` prints it). `key` rotates it. Admin only. |
 | `lake whoami` | Who the key in `.env` is: admin, or which tenant. `query` and `shell` say it too. |
 
@@ -93,6 +94,13 @@ Each view joins *raw files still `registered`* with *Delta rows whose `_source_f
 never moved or deleted, so a query that started before the swap still finishes. Each zone has
 its own Delta table: tenants are never mixed.
 
+Each compaction adds files to the Delta table, so its partitions fragment too. `optimize(source,
+zone, day)` rewrites one Delta partition into one file in **one commit** (same rows). The old files
+stay until `vacuum` deletes them, once no version newer than `COMPACT_VACUUM_HOURS` uses them: a query
+that started on the previous version still finishes. `ops.delta_tables` keeps each table's version,
+so an open `lake shell` reopens a table when it changes. The views read the files of the current
+version (from the Delta log) with DuckDB's `read_parquet`.
+
 ### Policy (`lake middleware run`)
 
 A partition is compacted when all four hold. Thresholds come from `.env`:
@@ -104,6 +112,8 @@ A partition is compacted when all four hold. Thresholds come from `.env`:
 | **fragmented**: many small raw files | `COMPACT_MIN_FILES`, `COMPACT_MAX_AVG_KB` | 20, avg < 1024 KB |
 | **closed**: no new file for a while | `COMPACT_QUIET_MIN` | 5 min |
 | how often it checks | `COMPACT_INTERVAL_S` | 30 s |
+| then: **optimize** a Delta partition with many files | `COMPACT_DELTA_MIN_FILES` | 10 |
+| then: **vacuum** Delta files unused for | `COMPACT_VACUUM_HOURS` | 1 h |
 
 Each decision is printed with its reasons, e.g.
 `compact  kpis/nike/2026-12-16: queries 3>=1, p95 2,260>=500ms, files 21>=20, avg 4.9<1024KB, quiet 12>=5min`.

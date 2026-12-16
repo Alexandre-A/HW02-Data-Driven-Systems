@@ -112,10 +112,11 @@ def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list
     for source in sorted(set(raw) | set(compacted)):
         parts = [read_files_sql(raw[source])] if raw[source] else []
         for zone, paths in compacted[source].items():
-            name = f"_optimized_{source}_{zone}"
-            con.register(name, DeltaTable(optimized_uri(root, zone, source), storage_options=storage_options)
-                         .to_pyarrow_dataset())
-            parts.append(f"SELECT * FROM {name} WHERE _source_file IN ({', '.join(repr(p) for p in paths)})")
+            # the Delta log says which Parquet files make up the current version; DuckDB reads them
+            # (arrival_date, the partition column, is in their folder name)
+            uris = DeltaTable(optimized_uri(root, zone, source), storage_options=storage_options).file_uris()
+            parts.append(f"SELECT * FROM read_parquet({_files(uris)}, hive_partitioning = true, union_by_name = true) "
+                         f"WHERE _source_file IN ({', '.join(repr(p) for p in paths)})")
         con.execute(f"CREATE OR REPLACE VIEW bronze_{source} AS " + " UNION ALL BY NAME ".join(parts))
 
 
@@ -137,8 +138,8 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
     """Build the bronze views of `sources` (default: all) from the current registry.
 
     Creating a view is the slow part of reading raw files: DuckDB opens every file to learn its
-    columns. So a view is only (re)built when its source's files changed since `built`, the
-    {source: registry rows} of the views this connection already has. Returns the updated dict.
+    columns. So a view is only (re)built when its source's files or Delta versions changed since
+    `built`, what this connection's views were built from. Returns the updated dict.
     """
     built = {} if built is None else built
     with ops.connect() as pg:
@@ -147,11 +148,16 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
             "WHERE %s::text[] IS NULL OR source = ANY(%s) ORDER BY path",
             (sources, sources),
         ).fetchall()
+        versions = pg.execute(
+            "SELECT source, zone, version FROM ops.delta_tables WHERE %s::text[] IS NULL OR source = ANY(%s)",
+            (sources, sources),
+        ).fetchall()
     by_source = defaultdict(list)
     for row in files:
         by_source[row[0]].append(row)
     for source, rows in by_source.items():
-        if built.get(source) != rows:
+        state = (rows, sorted(v for v in versions if v[0] == source))
+        if built.get(source) != state:
             register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options())
-            built[source] = rows
+            built[source] = state
     return built

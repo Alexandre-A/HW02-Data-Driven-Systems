@@ -6,6 +6,9 @@
   closed      no new raw file for COMPACT_QUIET_MIN minutes, so we don't compact while files still arrive
 
 Signals come from ops.query_log (per source) and ops.file_registry (per partition).
+
+Compaction appends to a Delta table, so its partitions fragment too: a Delta partition is optimized
+(its files rewritten into one) when it has at least COMPACT_DELTA_MIN_FILES files.
 """
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -37,4 +40,15 @@ def decide(partitions: list[tuple], latency: dict[str, tuple], cfg, now: datetim
         }
         why = ", ".join(("" if ok else "NOT ") + text for text, ok in checks.items())
         out.append(Decision(source, zone, day, all(checks.values()), why))
+    return out
+
+
+def decide_optimize(delta_partitions: list[tuple], cfg) -> list[Decision]:
+    """One decision per Delta partition with more than one file."""
+    out = []
+    for source, zone, day, files, _total in delta_partitions:
+        if files > 1:
+            ok = files >= cfg.compact_delta_min_files
+            out.append(Decision(source, zone, day, ok,
+                                f"{'' if ok else 'NOT '}delta files {files}>={cfg.compact_delta_min_files}"))
     return out

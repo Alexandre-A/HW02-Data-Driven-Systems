@@ -4,6 +4,11 @@ Order matters, so that no query sees a file twice or not at all:
 1. read the partition's 'registered' files and append them to the Delta table (one atomic commit);
 2. only then mark those files 'compacted' in ops.file_registry (one Postgres transaction).
 Raw files are never moved or deleted, so a query that started before the swap still finishes.
+
+Each compaction adds files to the Delta table, so its partitions fragment too. optimize() rewrites a
+partition's Delta files into one, in one commit; the old files stay (unused) until vacuum() deletes
+them after a retention, so a query still reading the previous version finishes.
+ops.delta_tables keeps each table's version, so the bronze views know when to reopen a table.
 """
 from datetime import date
 
@@ -39,4 +44,31 @@ def compact(duck: duckdb.DuckDBPyConnection, pg, root: str, source: str, zone: s
     with pg.transaction():                                                       # 2. then the swap
         pg.execute("UPDATE ops.file_registry SET status = 'compacted' WHERE path = ANY(%s)",
                    ([key for _, key in readable],))
+        record_version(pg, source, zone, version)
     return len(readable), version
+
+
+def optimize(pg, root: str, source: str, zone: str, day: date,
+             storage_options: dict | None = None) -> tuple[int, int, int]:
+    """Rewrite one partition of the Delta table into as few files as possible (one commit; the rows
+    don't change). Returns (files removed, files added, new version)."""
+    table = DeltaTable(bronze.optimized_uri(root, zone, source), storage_options=storage_options)
+    metrics = table.optimize.compact(partition_filters=[("arrival_date", "=", str(day))])
+    version = table.version()
+    with pg.transaction():
+        record_version(pg, source, zone, version)
+    return metrics["numFilesRemoved"], metrics["numFilesAdded"], version
+
+
+def vacuum(root: str, source: str, zone: str, retention_hours: int, storage_options: dict | None = None) -> int:
+    """Delete the files no version newer than `retention_hours` uses. Returns how many."""
+    table = DeltaTable(bronze.optimized_uri(root, zone, source), storage_options=storage_options)
+    return len(table.vacuum(retention_hours=retention_hours, dry_run=False, enforce_retention_duration=False))
+
+
+def record_version(pg, source: str, zone: str, version: int) -> None:
+    pg.execute(
+        "INSERT INTO ops.delta_tables (source, zone, version) VALUES (%s, %s, %s) "
+        "ON CONFLICT (source, zone) DO UPDATE SET version = excluded.version, updated_at = now()",
+        (source, zone, version),
+    )

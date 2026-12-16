@@ -44,3 +44,12 @@ def test_reason_names_what_failed():
     d = one(part("news", 5), {"news": (3, 2000)})
     assert "NOT files 5>=20" in d.why
     assert "NOT queries" not in d.why and "NOT p95" not in d.why
+
+
+def test_optimizes_a_delta_partition_with_enough_files():
+    from lakehouse.middleware.policy import decide_optimize
+
+    cfg = Cfg()
+    cfg.compact_delta_min_files = 10
+    got = decide_optimize([("news", "public", DAY, 12, 0), ("kpis", "nike", DAY, 3, 0), ("x", "public", DAY, 1, 0)], cfg)
+    assert [(d.source, d.compact) for d in got] == [("news", True), ("kpis", False)]   # 1 file: nothing to do

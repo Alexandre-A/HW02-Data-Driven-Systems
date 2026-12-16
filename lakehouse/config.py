@@ -24,6 +24,8 @@ class Settings:
     compact_min_files: int = int(os.getenv("COMPACT_MIN_FILES", "20"))           # fragmented: at least this many raw files
     compact_max_avg_kb: float = float(os.getenv("COMPACT_MAX_AVG_KB", "1024"))   # ... averaging under this size
     compact_quiet_min: float = float(os.getenv("COMPACT_QUIET_MIN", "5"))        # closed: no new file for this long
+    compact_delta_min_files: int = int(os.getenv("COMPACT_DELTA_MIN_FILES", "10"))  # optimize a Delta partition with this many files
+    compact_vacuum_hours: int = int(os.getenv("COMPACT_VACUUM_HOURS", "1"))         # then delete old Delta files after this long
     pg_dsn: str = (
         f"host={os.getenv('POSTGRES_HOST', 'localhost')} port={os.getenv('POSTGRES_PORT', '5432')} "
         f"user={os.getenv('POSTGRES_USER', 'lake')} password={os.getenv('POSTGRES_PASSWORD', 'lake-dev')} "
