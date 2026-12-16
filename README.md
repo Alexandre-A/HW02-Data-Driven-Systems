@@ -46,6 +46,8 @@ Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
 | `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95. |
 | `lake middleware compact SOURCE ZONE DAY` | Compacts one partition by hand. |
 | `lake middleware run [--once] [--dry-run]` | Compacts automatically, by the policy below. |
+| `lake tenants add T` / `key T` / `list` | Creates a tenant; its secret goes to the clipboard (`--show` prints it). `key` rotates it. Admin only. |
+| `lake whoami` | Who the key in `.env` is: admin, or which tenant. `query` and `shell` say it too. |
 
 Sources: `news`, `pageviews` (public); `kpis`, `contracts` (private, per tenant: `nike`, `adidas`).
 Formats: `jsonl`, `csv`, `parquet`, `xlsx`, `pdf`.
@@ -111,6 +113,25 @@ For a quick demo, lower them on the command line:
 ```bash
 COMPACT_WINDOW_MIN=5 COMPACT_MIN_P95_MS=200 COMPACT_QUIET_MIN=0.5 COMPACT_INTERVAL_S=5 uv run lake middleware run
 ```
+
+### Tenants
+
+`lake tenants add <t>` creates a RustFS user, `tenant-<t>`, with a generated secret and a policy
+that reaches only `raw|optimized/public/` and `raw|optimized/private/tenant_id=<t>/` (uploads: its
+own `raw` only). The secret is generated, set in RustFS and copied to the clipboard once (`--show`
+prints it): it is **stored nowhere** on our side, `ops.tenants` only maps access keys to tenants.
+`lake tenants key <t>` rotates it: a new secret, and the old one stops working at once. Even SQL that names another tenant's file by hand is refused by RustFS (`AccessDenied`):
+put the tenant's key in `LAKE_ACCESS_KEY` / `LAKE_SECRET_KEY` and try it.
+
+**Identity is the key.** The CLI uses `LAKE_ACCESS_KEY` / `LAKE_SECRET_KEY` from `.env`, or, when
+they are not set, the RustFS root account (`RUSTFS_ROOT_USER` / `RUSTFS_ROOT_PASSWORD`, which the
+container also uses). The root account is the admin; a tenant's key identifies that tenant
+(`lake whoami`). There are no separate users or passwords. `lake up` and `lake tenants …` need the
+admin key; `watch` and `middleware` too, as they read every zone.
+
+Using this to restrict queries (`tenants.whoami()`, then building the views only from `public` and
+that tenant's files) is the access layer: Person 2. Until then, a tenant's `lake query` fails with `403` on other tenants'
+files rather than hiding them.
 
 ## Tests
 

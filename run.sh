@@ -19,6 +19,7 @@ trap stop INT TERM EXIT
 $COMPOSE up -d
 uv sync -q
 
+
 echo "waiting for RustFS and Postgres..."
 for _ in $(seq 30); do
     .venv/bin/lake up >/dev/null 2>&1 && break

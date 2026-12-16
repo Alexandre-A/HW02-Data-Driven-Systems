@@ -10,9 +10,10 @@ app = typer.Typer(no_args_is_help=True, help="Multi-tenant lakehouse: platform c
 
 @app.command()
 def up() -> None:
-    """Create the bucket and apply the ops schema in Postgres (safe to run repeatedly)."""
+    """Create the bucket and apply the ops schema in Postgres (safe to run repeatedly). Admin only."""
     from lakehouse import ops, storage
 
+    admin_only()
     created = storage.ensure_bucket()
     typer.echo(f"bucket '{settings.bucket}': {'created' if created else 'already exists'}")
     storage.notify_on_raw()
@@ -88,6 +89,7 @@ def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "
     """Run one SQL query over the lake: one view, bronze_<source>, per registered source."""
     from lakehouse import bronze
 
+    typer.echo(identity_line())
     run_sql(bronze.duck(), sql, {})
 
 
@@ -101,7 +103,7 @@ def shell() -> None:
     from lakehouse import bronze
 
     con, built = bronze.duck(), {}
-    typer.echo("lake shell: one SQL query per line; .status, .compact <source> <zone> <day>, .quit")
+    typer.echo(f"lake shell {identity_line()}: one SQL query per line; .status, .compact <source> <zone> <day>, .quit")
     while True:
         try:
             line = input("lake> ").strip().rstrip(";")
@@ -208,3 +210,84 @@ def run(
         except KeyboardInterrupt:
             typer.echo("middleware stopped")
             break
+
+
+def admin_only() -> None:
+    """Management commands need the admin key (the RustFS root account)."""
+    from lakehouse import tenants
+
+    if not tenants.is_admin():
+        typer.echo("This command needs the admin key (see `lake whoami`).")
+        raise typer.Exit(1)
+
+
+tenants_app = typer.Typer(no_args_is_help=True, help="Tenants (brands): each gets its own storage key. Admin only.",
+                          callback=admin_only)
+app.add_typer(tenants_app, name="tenants")
+
+
+SHOW = typer.Option(False, "--show", help="Print the secret instead of copying it to the clipboard.")
+
+
+def hand_over(key: tuple[str, str], show: bool) -> None:
+    """Give a tenant its key: the secret goes to the clipboard, so it doesn't stay in the terminal's
+    scrollback or in logs. Printed only with --show, or with no clipboard tool. It is not stored anywhere."""
+    import shutil
+    import subprocess
+
+    access, secret = key
+    typer.echo(f"  access key: {access}")
+    tools = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["pbcopy"]]
+    tool = next((t for t in tools if shutil.which(t[0])), None)
+    if show or tool is None:
+        typer.echo(f"  secret key: {secret}" + ("" if show else "   (no clipboard tool found: wl-copy, xclip, xsel)"))
+        typer.echo("  It is not stored anywhere: if it is lost, rotate it with `lake tenants key`.")
+        return
+    subprocess.run(tool, input=secret.encode(), check=True)
+    typer.echo("  secret key: copied to the clipboard. Hand it to the tenant, then copy something else over it.\n"
+               "  It is not stored anywhere: if it is lost, rotate it with `lake tenants key`.")
+
+
+@tenants_app.command("add")
+def tenants_add(tenant: str = typer.Argument(..., help="e.g. nike"), show: bool = SHOW) -> None:
+    """Create a tenant, or re-apply its policy: RustFS user + policy limited to public data and its own zone."""
+    from lakehouse import tenants
+
+    key = tenants.add_tenant(tenant)
+    typer.echo(f"tenant {tenant}: its key reads public data and raw|optimized/private/tenant_id={tenant}/ only")
+    if key:
+        hand_over(key, show)
+    else:
+        typer.echo("  already existed: policy re-applied, key unchanged (`lake tenants key` rotates it)")
+
+
+@tenants_app.command("key")
+def tenants_key(tenant: str = typer.Argument(...), show: bool = SHOW) -> None:
+    """Rotate a tenant's storage key: a new secret, the old one stops working at once."""
+    from lakehouse import tenants
+
+    hand_over(tenants.rotate_key(tenant), show)
+    typer.echo("  the previous secret no longer works")
+
+
+@tenants_app.command("list")
+def tenants_list() -> None:
+    """List tenants."""
+    from lakehouse import tenants
+
+    for t in tenants.list_tenants():
+        typer.echo(t)
+
+
+def identity_line() -> str:
+    from lakehouse import tenants
+
+    kind, tenant = tenants.whoami()
+    return {"admin": "as admin (sees every tenant)", "tenant": f"as tenant {tenant}"}.get(
+        kind, f"with an invalid key ({settings.s3_access_key!r}: wrong secret, or not a tenant's key)")
+
+
+@app.command()
+def whoami() -> None:
+    """Who the key in .env is: admin, or which tenant."""
+    typer.echo(f"{settings.s3_access_key}: {identity_line().removeprefix('as ').removeprefix('with ')}")

@@ -21,3 +21,17 @@ CREATE TABLE IF NOT EXISTS ops.query_log (
     duration_ms DOUBLE PRECISION NOT NULL,
     ok          BOOLEAN NOT NULL
 );
+
+-- Tenants (brands). Each has its own RustFS user, limited to public data + its own zone.
+-- Only the access key is kept: the secret is handed to the tenant once and lives only in RustFS.
+CREATE TABLE IF NOT EXISTS ops.tenants (
+    tenant_id          TEXT PRIMARY KEY,
+    storage_access_key TEXT NOT NULL UNIQUE,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rotated_at         TIMESTAMPTZ
+);
+ALTER TABLE ops.tenants DROP COLUMN IF EXISTS storage_secret_enc;   -- older versions kept it, encrypted
+ALTER TABLE ops.tenants ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ;
+
+-- Identity is the storage key (see lakehouse/tenants.py): no users table.
+DROP TABLE IF EXISTS ops.users;

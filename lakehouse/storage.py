@@ -3,6 +3,7 @@ from lakehouse.config import settings
 
 
 def s3_client():
+    """S3 client with the key in .env."""
     import boto3
 
     return boto3.client(
@@ -15,7 +16,7 @@ def s3_client():
 
 
 def delta_options() -> dict:
-    """Storage options for deltalake (delta-rs) on RustFS.
+    """Storage options for deltalake (delta-rs) on RustFS, with the key in .env.
     Unsafe rename is fine: the middleware is the only writer of the Delta tables."""
     return {
         "AWS_ENDPOINT_URL": settings.s3_endpoint,

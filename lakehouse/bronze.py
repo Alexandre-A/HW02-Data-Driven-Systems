@@ -120,7 +120,7 @@ def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list
 
 
 def duck() -> duckdb.DuckDBPyConnection:
-    """DuckDB connection that can read the lake on RustFS (no views yet)."""
+    """DuckDB connection that reads the lake on RustFS (no views yet), with the key in .env."""
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
     endpoint = urlparse(settings.s3_endpoint)
@@ -155,10 +155,3 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
             register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options())
             built[source] = rows
     return built
-
-
-def connect() -> duckdb.DuckDBPyConnection:
-    """DuckDB connection with a bronze view per registered source."""
-    con = duck()
-    refresh(con)
-    return con
