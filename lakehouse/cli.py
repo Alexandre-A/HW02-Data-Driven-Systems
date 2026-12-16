@@ -5,7 +5,7 @@ import typer
 
 from datagen import generate
 
-from lakehouse import ops, storage
+from lakehouse import bronze, ops, storage
 from lakehouse.arrival import watcher
 from lakehouse.config import settings
 
@@ -47,3 +47,9 @@ def watch() -> None:
     """Register new files that land in raw/ (no conversion), as RustFS reports them."""
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
     watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
+
+
+@app.command()
+def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "SELECT * FROM bronze_news LIMIT 5".')) -> None:
+    """Run SQL directly over the raw files (views: bronze_news, bronze_pageviews)."""
+    bronze.connect().sql(sql).show(max_width=200)
