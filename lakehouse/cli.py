@@ -7,6 +7,7 @@ from datagen import generate
 
 from lakehouse import bronze, ops, storage
 from lakehouse.arrival import watcher
+from lakehouse.middleware import monitor
 from lakehouse.config import settings
 
 app = typer.Typer(no_args_is_help=True, help="Multi-tenant lakehouse: platform commands.")
@@ -55,5 +56,34 @@ def watch() -> None:
 
 @app.command()
 def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "SELECT * FROM bronze_news LIMIT 5".')) -> None:
-    """Run SQL directly over the raw files: one view, bronze_<source>, per registered source."""
-    bronze.connect().sql(sql).show(max_width=200)
+    """Run SQL directly over the raw files: one view, bronze_<source>, per registered source.
+
+    Each run is timed and logged in ops.query_log (the middleware's latency signal).
+    """
+    con = bronze.connect()
+    try:
+        # run once into a temp table, so the timing is the query and showing it doesn't run it again
+        _, ms = monitor.timed(lambda: con.execute(f"CREATE TEMP TABLE _result AS {sql}"))
+    except Exception:
+        monitor.log_query(sql, 0, ok=False)
+        raise
+    monitor.log_query(sql, ms, ok=True)
+    result = con.sql("FROM _result")
+    result.show(max_width=200)
+    typer.echo(f"{con.sql('SELECT count(*) FROM _result').fetchall()[0][0]} rows in {ms:.0f} ms")
+
+middleware = typer.Typer(no_args_is_help=True, help="Compaction middleware.")
+app.add_typer(middleware, name="middleware")
+
+
+@middleware.command()
+def status(minutes: int = typer.Option(60, help="Latency window, in minutes.")) -> None:
+    """Show each raw partition (files, size) and each source's query latency."""
+    lat = monitor.latency(minutes)
+    typer.echo(f"{'source':<11} {'zone':<8} {'arrival':<11} {'files':>6} {'total':>10} {'avg':>9}"
+               f"   queries/{minutes}m  p95")
+    for source, zone, day, files, total, avg in monitor.partitions():
+        n, p95 = lat.get(source, (0, None))
+        p95_txt = f"{p95:,.0f} ms" if p95 is not None else "-"
+        typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>6} {total / 1024:>8.1f}KB {avg / 1024:>7.1f}KB"
+                   f"   {n:>10}  {p95_txt}")
