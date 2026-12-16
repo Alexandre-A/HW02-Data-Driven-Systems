@@ -24,3 +24,7 @@ def ensure_bucket(name: str = settings.bucket) -> bool:
     except ClientError:
         s3.create_bucket(Bucket=name)
         return True
+
+
+def put_bytes(key: str, data: bytes, bucket: str = settings.bucket) -> None:
+    s3_client().put_object(Bucket=bucket, Key=key, Body=data)
