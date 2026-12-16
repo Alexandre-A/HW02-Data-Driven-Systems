@@ -130,7 +130,7 @@ def show_status(minutes: int) -> None:
     lat = monitor.latency(minutes)
     typer.echo(f"{'source':<11} {'zone':<8} {'arrival':<11} {'raw files':>9} {'raw total':>10} {'raw avg':>9}"
                f" {'compacted':>9}   queries/{minutes}m  p95")
-    for source, zone, day, files, total, avg, compacted in monitor.partitions():
+    for source, zone, day, files, total, avg, compacted, _last in monitor.partitions():
         n, p95 = lat.get(source, (0, None))
         p95_txt = f"{p95:,.0f} ms" if p95 is not None else "-"
         typer.echo(f"{source:<11} {zone:<8} {day!s:<11} {files:>9} {total / 1024:>8.1f}KB {avg / 1024:>7.1f}KB"
@@ -166,3 +166,38 @@ def compact(
     from lakehouse import bronze
 
     compact_partition(bronze.duck(), source, zone, day)
+
+
+@middleware.command()
+def run(
+    once: bool = typer.Option(False, "--once", help="Check a single time and exit."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only say what would be compacted."),
+) -> None:
+    """Compact partitions automatically, by the policy in lakehouse/middleware/policy.py (thresholds: COMPACT_* in .env)."""
+    import time
+    from datetime import datetime, timezone
+
+    from lakehouse import bronze
+    from lakehouse.middleware import monitor, policy
+
+    s = settings
+    typer.echo(f"policy: queries>={s.compact_min_queries} in {s.compact_window_min}min, p95>={s.compact_min_p95_ms:g}ms, "
+               f"files>={s.compact_min_files}, avg<{s.compact_max_avg_kb:g}KB, quiet>={s.compact_quiet_min:g}min; "
+               f"every {s.compact_interval_s:g}s")
+    con = None
+    while True:
+        decisions = policy.decide(monitor.partitions(), monitor.latency(s.compact_window_min), s,
+                                  datetime.now(timezone.utc))
+        for d in decisions:
+            name = f"{d.source}/{d.zone}/{d.day}"
+            if not d.compact:
+                if once or dry_run:
+                    typer.echo(f"skip     {name}: {d.why}")
+                continue
+            typer.echo(f"{'would compact' if dry_run else 'compact'}  {name}: {d.why}")
+            if not dry_run:
+                con = con or bronze.duck()
+                compact_partition(con, d.source, d.zone, str(d.day))
+        if once:
+            break
+        time.sleep(s.compact_interval_s)

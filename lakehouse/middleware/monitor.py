@@ -26,15 +26,16 @@ def timed(fn):
 
 
 def partitions() -> list[tuple]:
-    """(source, zone, arrival_date, raw files, raw bytes, avg raw bytes, compacted files) per partition.
-    Raw files are those still read in their original format (status 'registered')."""
+    """(source, zone, arrival_date, raw files, raw bytes, avg raw bytes, compacted files, last raw arrival)
+    per partition. Raw files are those still read in their original format (status 'registered')."""
     with ops.connect() as con:
         return con.execute("""
             SELECT source, zone, arrival_date,
                    count(*) FILTER (WHERE status = 'registered'),
                    coalesce(sum(size_bytes) FILTER (WHERE status = 'registered'), 0),
                    coalesce(avg(size_bytes) FILTER (WHERE status = 'registered'), 0)::BIGINT,
-                   count(*) FILTER (WHERE status = 'compacted')
+                   count(*) FILTER (WHERE status = 'compacted'),
+                   max(registered_at) FILTER (WHERE status = 'registered')
             FROM ops.file_registry
             GROUP BY source, zone, arrival_date
             ORDER BY source, zone, arrival_date

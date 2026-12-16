@@ -14,6 +14,15 @@ class Settings:
     s3_secret_key: str = os.getenv("RUSTFS_SECRET_KEY", "")
     bucket: str = os.getenv("LAKE_BUCKET", "lake")
     webhook_port: int = int(os.getenv("WEBHOOK_PORT", "3020"))
+    # Compaction policy (`lake middleware run`): a partition is compacted when its source is
+    # used and slow, and the partition is fragmented and closed. See lakehouse/middleware/policy.py.
+    compact_interval_s: float = float(os.getenv("COMPACT_INTERVAL_S", "30"))     # how often the loop checks
+    compact_window_min: int = int(os.getenv("COMPACT_WINDOW_MIN", "60"))         # query history it looks at
+    compact_min_queries: int = int(os.getenv("COMPACT_MIN_QUERIES", "1"))        # used: at least this many queries
+    compact_min_p95_ms: float = float(os.getenv("COMPACT_MIN_P95_MS", "500"))    # slow: p95 at least this
+    compact_min_files: int = int(os.getenv("COMPACT_MIN_FILES", "20"))           # fragmented: at least this many raw files
+    compact_max_avg_kb: float = float(os.getenv("COMPACT_MAX_AVG_KB", "1024"))   # ... averaging under this size
+    compact_quiet_min: float = float(os.getenv("COMPACT_QUIET_MIN", "5"))        # closed: no new file for this long
     pg_dsn: str = (
         f"host={os.getenv('POSTGRES_HOST', 'localhost')} port={os.getenv('POSTGRES_PORT', '5432')} "
         f"user={os.getenv('POSTGRES_USER', 'lake')} password={os.getenv('POSTGRES_PASSWORD', 'lake-dev')} "
