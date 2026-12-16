@@ -25,21 +25,25 @@ def up() -> None:
 
 @app.command()
 def datagen(
-    news: int = typer.Option(3, help="How many news files (JSON lines) to drop."),
-    articles: int = typer.Option(20, help="Articles per news file."),
-    pageviews: int = typer.Option(1, help="How many pageviews files (CSV) to drop."),
+    source: str = typer.Argument(..., help=f"One of: {', '.join(generate.SOURCES)}."),
+    fmt: str = typer.Option("jsonl", "--format", help=f"One of: {', '.join(generate.FORMATS)}."),
+    files: int = typer.Option(1, help="How many files to drop."),
+    rows: int = typer.Option(20, help="Rows per file."),
+    tenant: str = typer.Option(None, help="Tenant for private sources (default: every tenant)."),
     seed: int = typer.Option(None, help="Random seed, for repeatable data."),
 ) -> None:
-    """Drop synthetic public files into raw/, exactly as a source would deliver them."""
+    """Drop synthetic files of a source, in any format, into raw/."""
     rng = random.Random(seed)
-    for _ in range(news):
-        key = generate.raw_key("news", generate.now_utc(), "jsonl", rng)
-        storage.put_bytes(key, generate.news_jsonl(rng, articles, generate.now_utc()))
-        typer.echo(key)
-    for _ in range(pageviews):
-        key = generate.raw_key("pageviews", generate.now_utc(), "csv", rng)
-        storage.put_bytes(key, generate.pageviews_csv(rng, generate.now_utc().date()))
-        typer.echo(key)
+    if source in generate.PRIVATE_SOURCES:
+        tenants = [tenant] if tenant else list(generate.SPONSORS)
+    else:
+        tenants = [tenant]
+    for t in tenants:
+        for _ in range(files):
+            now = generate.now_utc()
+            key = generate.raw_key(source, now, fmt, rng, t)
+            storage.put_bytes(key, generate.make_file(source, fmt, rng, rows, now, t))
+            typer.echo(key)
 
 
 @app.command()
@@ -51,5 +55,5 @@ def watch() -> None:
 
 @app.command()
 def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "SELECT * FROM bronze_news LIMIT 5".')) -> None:
-    """Run SQL directly over the raw files (views: bronze_news, bronze_pageviews)."""
+    """Run SQL directly over the raw files: one view, bronze_<source>, per registered source."""
     bronze.connect().sql(sql).show(max_width=200)

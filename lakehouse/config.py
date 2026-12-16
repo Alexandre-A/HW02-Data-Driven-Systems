@@ -15,7 +15,7 @@ class Settings:
     bucket: str = os.getenv("LAKE_BUCKET", "lake")
     webhook_port: int = int(os.getenv("WEBHOOK_PORT", "3020"))
     pg_dsn: str = (
-        f"host=localhost port={os.getenv('POSTGRES_PORT', '5432')} "
+        f"host={os.getenv('POSTGRES_HOST', 'localhost')} port={os.getenv('POSTGRES_PORT', '5432')} "
         f"user={os.getenv('POSTGRES_USER', 'lake')} password={os.getenv('POSTGRES_PASSWORD', 'lake-dev')} "
         f"dbname={os.getenv('POSTGRES_DB', 'lake')}"
     )

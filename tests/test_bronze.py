@@ -1,29 +1,61 @@
 import random
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 import duckdb
 
-from datagen.generate import news_jsonl, pageviews_csv
+from datagen.generate import make_file
 from lakehouse.bronze import register_bronze_views
 
+DAY = "arrival_date=2026-12-16"
+NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
 
-def test_views_read_raw_files_in_place(tmp_path):
-    rng = random.Random(1)
-    news = tmp_path / "raw/public/news/arrival_date=2026-12-16"
-    views = tmp_path / "raw/public/pageviews/arrival_date=2026-12-16"
-    news.mkdir(parents=True)
-    views.mkdir(parents=True)
-    (news / "a.jsonl").write_bytes(news_jsonl(rng, 5, datetime(2026, 12, 16, tzinfo=timezone.utc)))
-    (views / "b.csv").write_bytes(pageviews_csv(rng, date(2026, 12, 16)))
 
+def lake(tmp_path, specs):
+    """specs: (source, format, tenant). Writes one file each and returns registry-style rows."""
+    rng, files = random.Random(7), []
+    for i, (source, fmt, tenant) in enumerate(specs):
+        zone = f"private/tenant_id={tenant}" if tenant else "public"
+        key = f"raw/{zone}/{source}/{DAY}/f{i}.{fmt}"
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(make_file(source, fmt, rng, 2, NOW, tenant))
+        files.append((source, fmt, key))
     con = duckdb.connect()
-    register_bronze_views(con, str(tmp_path))
+    register_bronze_views(con, str(tmp_path), files)
+    return con
 
-    n, day, vis, src = con.execute(
-        "SELECT count(*), any_value(arrival_date), any_value(visibility), any_value(_source_file) FROM bronze_news"
+
+def test_one_source_mixes_formats(tmp_path):
+    con = lake(tmp_path, [("news", "jsonl", None), ("news", "parquet", None), ("news", "csv", None)])
+    n_files, day, vis = con.execute(
+        "SELECT count(DISTINCT _source_file), any_value(arrival_date), any_value(visibility) FROM bronze_news"
     ).fetchone()
-    assert n >= 5
-    assert str(day) == "2026-12-16"
-    assert vis == "public"
-    assert src.endswith("a.jsonl")
-    assert con.execute("SELECT count(*) FROM bronze_pageviews").fetchone()[0] == 6
+    assert n_files == 3 and str(day) == "2026-12-16" and vis == "public"
+
+
+def test_every_format_in_one_select_and_a_pdf_csv_join(tmp_path):
+    con = lake(tmp_path, [("news", "jsonl", None), ("news", "parquet", None), ("pageviews", "csv", None),
+                          ("kpis", "xlsx", "nike"), ("contracts", "pdf", "nike")])
+    everything = con.sql("""
+        SELECT * FROM bronze_news
+        UNION ALL BY NAME SELECT * FROM bronze_pageviews
+        UNION ALL BY NAME SELECT * FROM bronze_kpis
+        UNION ALL BY NAME SELECT * FROM bronze_contracts
+    """)
+    formats = {row[0].rsplit(".", 1)[1] for row in everything.select("_source_file").fetchall()}
+    assert formats == {"jsonl", "parquet", "csv", "xlsx", "pdf"}
+    assert con.execute("SELECT DISTINCT tenant_id, visibility FROM bronze_kpis").fetchall() == [("nike", "private")]
+
+    # PDF (contract text) joined with CSV (pageviews) on the athlete's name
+    joined = con.sql("""
+        SELECT regexp_extract(c.text, 'Athlete: ([^\\n]+)', 1) AS athlete, p.views
+        FROM bronze_contracts c
+        JOIN bronze_pageviews p ON replace(p.article, '_', ' ') = regexp_extract(c.text, 'Athlete: ([^\\n]+)', 1)
+    """).fetchall()
+    assert joined and all(views > 0 for _, views in joined)
+
+
+def test_unknown_formats_are_skipped(tmp_path):
+    con = duckdb.connect()
+    register_bronze_views(con, str(tmp_path), [("misc", "docx", "raw/public/misc/arrival_date=2026-12-16/x.docx")])
+    assert con.execute("SELECT count(*) FROM duckdb_views() WHERE view_name = 'bronze_misc'").fetchone()[0] == 0
