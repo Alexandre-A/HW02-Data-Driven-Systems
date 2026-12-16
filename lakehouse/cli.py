@@ -58,20 +58,26 @@ def watch() -> None:
     watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
 
 
-def run_sql(con, sql: str) -> None:
-    """Run one query, log its duration in ops.query_log (the middleware's latency signal) and show it."""
+def run_sql(con, sql: str, built: dict) -> dict:
+    """Run one query and show it. Builds the views it reads first, and counts that time too:
+    opening every raw file to learn its columns is part of what reading raw files costs.
+    The total goes to ops.query_log, the middleware's latency signal. Returns the updated `built`."""
+    from lakehouse import bronze
     from lakehouse.middleware import monitor
 
+    built, views_ms = monitor.timed(lambda: bronze.refresh(con, monitor.sources_in(sql), built))
     con.execute("DROP TABLE IF EXISTS _result")
     try:
         # run once into a temp table, so the timing is the query and showing it doesn't run it again
-        _, ms = monitor.timed(lambda: con.execute(f"CREATE TEMP TABLE _result AS {sql}"))
+        _, query_ms = monitor.timed(lambda: con.execute(f"CREATE TEMP TABLE _result AS {sql}"))
     except Exception:
         monitor.log_query(sql, 0, ok=False)
         raise
-    monitor.log_query(sql, ms, ok=True)
+    monitor.log_query(sql, views_ms + query_ms, ok=True)
     con.sql("FROM _result").show(max_width=200)
-    typer.echo(f"{con.sql('SELECT count(*) FROM _result').fetchall()[0][0]} rows in {ms:.0f} ms")
+    rows = con.sql("SELECT count(*) FROM _result").fetchall()[0][0]
+    typer.echo(f"{rows} rows in {views_ms + query_ms:,.0f} ms (views {views_ms:,.0f} + query {query_ms:,.0f})")
+    return built
 
 
 @app.command()
@@ -79,19 +85,19 @@ def query(sql: str = typer.Argument(..., help='SQL over the bronze views, e.g. "
     """Run one SQL query over the lake: one view, bronze_<source>, per registered source."""
     from lakehouse import bronze
 
-    run_sql(bronze.connect(), sql)
+    run_sql(bronze.duck(), sql, {})
 
 
 @app.command()
 def shell() -> None:
     """Interactive SQL over the lake. Starts once, then each query only costs its own run.
 
-    Views are rebuilt only when the registry changed, so new and compacted files still show up straight away.
+    A view is rebuilt only when its source's files changed, so new and compacted files still show up straight away.
     Besides SQL: .status, .compact <source> <zone> <YYYY-MM-DD>, .quit
     """
     from lakehouse import bronze
 
-    con, registry = bronze.duck(), None
+    con, built = bronze.duck(), {}
     typer.echo("lake shell: one SQL query per line; .status, .compact <source> <zone> <day>, .quit")
     while True:
         try:
@@ -109,8 +115,7 @@ def shell() -> None:
                 _, source, zone, day = line.split()
                 compact_partition(con, source, zone, day)
             else:
-                registry = bronze.refresh(con, registry)
-                run_sql(con, line)
+                built = run_sql(con, line, built)
         except Exception as e:  # a bad query must not end the session
             typer.echo(f"error: {e}")
 

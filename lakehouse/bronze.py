@@ -128,21 +128,33 @@ def duck() -> duckdb.DuckDBPyConnection:
         "CREATE SECRET lake (TYPE s3, KEY_ID ?, SECRET ?, ENDPOINT ?, URL_STYLE 'path', USE_SSL ?, REGION 'us-east-1')",
         [settings.s3_access_key, settings.s3_secret_key, endpoint.netloc, endpoint.scheme == "https"],
     )
+    con.execute("SET enable_http_metadata_cache = true")   # don't ask RustFS twice about the same file
     prepare(con)
     return con
 
 
-def refresh(con: duckdb.DuckDBPyConnection, previous: list | None = None) -> list:
-    """(Re)build the bronze views from the current registry, picking up new and compacted files.
+def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, built: dict | None = None) -> dict:
+    """Build the bronze views of `sources` (default: all) from the current registry.
 
-    Creating the views makes DuckDB read every file's schema, which is the slow part, so
-    nothing is rebuilt when the registry is unchanged since `previous`. Returns the registry rows.
+    Creating a view is the slow part of reading raw files: DuckDB opens every file to learn its
+    columns. So a view is only (re)built when its source's files changed since `built`, the
+    {source: registry rows} of the views this connection already has. Returns the updated dict.
     """
+    built = {} if built is None else built
     with ops.connect() as pg:
-        files = pg.execute("SELECT source, zone, format, path, status FROM ops.file_registry ORDER BY path").fetchall()
-    if files != previous:
-        register_bronze_views(con, f"s3://{settings.bucket}", files, storage.delta_options())
-    return files
+        files = pg.execute(
+            "SELECT source, zone, format, path, status FROM ops.file_registry "
+            "WHERE %s::text[] IS NULL OR source = ANY(%s) ORDER BY path",
+            (sources, sources),
+        ).fetchall()
+    by_source = defaultdict(list)
+    for row in files:
+        by_source[row[0]].append(row)
+    for source, rows in by_source.items():
+        if built.get(source) != rows:
+            register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options())
+            built[source] = rows
+    return built
 
 
 def connect() -> duckdb.DuckDBPyConnection:
