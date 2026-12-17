@@ -23,8 +23,13 @@ PATH_COLUMNS = """
     filename AS _source_file"""
 
 
+def _lit(text: str) -> str:
+    """A SQL string literal. File names come from uploads, so a quote in one must not end the string."""
+    return "'" + text.replace("'", "''") + "'"
+
+
 def _files(paths: list[str]) -> str:
-    return "[" + ", ".join(f"'{p}'" for p in paths) + "]"
+    return "[" + ", ".join(_lit(p) for p in paths) + "]"
 
 
 def _native(reader: str):
@@ -36,7 +41,7 @@ def _native(reader: str):
 def _xlsx(paths: list[str]) -> str:
     """DuckDB reads one spreadsheet per call, so one SELECT per file."""
     return " UNION ALL BY NAME ".join(
-        f"SELECT * EXCLUDE (filename), {PATH_COLUMNS} FROM (SELECT *, '{p}' AS filename FROM read_xlsx('{p}'))"
+        f"SELECT * EXCLUDE (filename), {PATH_COLUMNS} FROM (SELECT *, {_lit(p)} AS filename FROM read_xlsx({_lit(p)}))"
         for p in paths
     )
 
@@ -116,7 +121,7 @@ def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list
             # (arrival_date, the partition column, is in their folder name)
             uris = DeltaTable(optimized_uri(root, zone, source), storage_options=storage_options).file_uris()
             parts.append(f"SELECT * FROM read_parquet({_files(uris)}, hive_partitioning = true, union_by_name = true) "
-                         f"WHERE _source_file IN ({', '.join(repr(p) for p in paths)})")
+                         f"WHERE _source_file IN ({', '.join(_lit(p) for p in paths)})")
         con.execute(f"CREATE OR REPLACE VIEW bronze_{source} AS " + " UNION ALL BY NAME ".join(parts))
 
 
