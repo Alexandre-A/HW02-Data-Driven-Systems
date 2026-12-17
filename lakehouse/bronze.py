@@ -134,23 +134,32 @@ def duck() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, built: dict | None = None) -> dict:
+def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, built: dict | None = None,
+            zones: list[str] | None = None) -> dict:
     """Build the bronze views of `sources` (default: all) from the current registry.
 
     Creating a view is the slow part of reading raw files: DuckDB opens every file to learn its
     columns. So a view is only (re)built when its source's files or Delta versions changed since
     `built`, what this connection's views were built from. Returns the updated dict.
+
+    `zones` ("public" and/or tenant ids, default: all) limits the views to files of those zones:
+    a tenant's connection can only read its own zone and public, so other zones must stay out.
+
+    Only files 'registered' or 'compacted' are read: a 'pending' file (schema change waiting for its
+    owner) or a 'quarantined' one would put rows the silver layer can't map into every query.
     """
     built = {} if built is None else built
     with ops.connect() as pg:
         files = pg.execute(
             "SELECT source, zone, format, path, status FROM ops.file_registry "
-            "WHERE %s::text[] IS NULL OR source = ANY(%s) ORDER BY path",
-            (sources, sources),
+            "WHERE (%s::text[] IS NULL OR source = ANY(%s)) AND (%s::text[] IS NULL OR zone = ANY(%s)) "
+            "AND status IN ('registered', 'compacted') ORDER BY path",
+            (sources, sources, zones, zones),
         ).fetchall()
         versions = pg.execute(
-            "SELECT source, zone, version FROM ops.delta_tables WHERE %s::text[] IS NULL OR source = ANY(%s)",
-            (sources, sources),
+            "SELECT source, zone, version FROM ops.delta_tables "
+            "WHERE (%s::text[] IS NULL OR source = ANY(%s)) AND (%s::text[] IS NULL OR zone = ANY(%s))",
+            (sources, sources, zones, zones),
         ).fetchall()
     by_source = defaultdict(list)
     for row in files:
