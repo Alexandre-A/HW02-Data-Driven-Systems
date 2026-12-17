@@ -60,3 +60,14 @@ def test_built_state_is_per_zone_set(three_zones):
     built = bronze.refresh(con, [three_zones], zones=["public", "nike"])
     bronze.refresh(con, [three_zones], built=built)
     assert rows(con, three_zones) == ["adidas", "nike", "public"]
+
+
+def test_files_waiting_for_a_decision_stay_out(three_zones):
+    """pending (schema change to confirm) and quarantined files are not read by any view."""
+    with ops.connect() as pg:
+        pg.execute("UPDATE ops.file_registry SET status = 'pending' WHERE source = %s AND zone = 'nike'", (three_zones,))
+        pg.execute("UPDATE ops.file_registry SET status = 'quarantined' WHERE source = %s AND zone = 'adidas'",
+                   (three_zones,))
+    con = bronze.duck()
+    bronze.refresh(con, [three_zones])
+    assert rows(con, three_zones) == ["public"]
