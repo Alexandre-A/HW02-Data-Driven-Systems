@@ -10,16 +10,16 @@
   are accepted. The file is registered at once, so it does not wait for the watcher.
 """
 import secrets
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
 import boto3
 from botocore.exceptions import ClientError
 
-from lakehouse import ops, storage
+from lakehouse import bronze, drift, ops, storage
 from lakehouse.access import User
 from lakehouse.arrival import watcher
-from lakehouse.arrival.watcher import RawFile
 from lakehouse.bronze import READERS
 from lakehouse.config import settings
 
@@ -51,8 +51,17 @@ def _client(credentials: tuple[str, str] | None):
                         aws_secret_access_key=credentials[1], region_name="us-east-1")
 
 
-def upload(user: User, credentials: tuple[str, str] | None, source: str, filename: str, data: bytes) -> RawFile:
-    """Store a file in the user's zone and register it. Returns the registered file."""
+@dataclass
+class Uploaded:
+    path: str
+    source: str
+    changes: list = field(default_factory=list)     # drift.diff rows: (change, column, old type, new type)
+    pending: bool = False                           # a type change: out of the views until the admin decides
+
+
+def upload(user: User, credentials: tuple[str, str] | None, source: str, filename: str, data: bytes) -> Uploaded:
+    """Store a file in the user's zone, register it and run the drift check (as `lake watch` does for
+    files that arrive by themselves)."""
     key = key_for(user, source, filename)
     s3 = _client(credentials)
     try:
@@ -65,6 +74,10 @@ def upload(user: User, credentials: tuple[str, str] | None, source: str, filenam
         put = s3.put_object(Bucket=settings.bucket, Key=key, Body=data)
     except ClientError as e:
         raise UploadRefused("The storage refused the upload.") from e
-    with ops.connect() as con:
-        watcher.register(con, key, len(data), put.get("ETag", ""))
-    return watcher.parse_key(key)
+    with ops.connect() as pg:
+        f = watcher.register(pg, key, len(data), put.get("ETag", ""))
+    changes = []
+    if f is not None:                   # registered now by us (not already by the watcher)
+        with ops.connect() as pg:       # the platform reads the file's columns, like the watcher
+            changes = drift.check(pg, bronze.duck(), f"s3://{settings.bucket}", f)
+    return Uploaded(key, source, changes, drift.needs_confirmation(changes))

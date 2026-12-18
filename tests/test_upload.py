@@ -69,6 +69,7 @@ def nike(pg_admin):
     yield session, key, uploaded
     session.close()
     pg_admin.execute("DELETE FROM ops.file_registry WHERE path = ANY(%s)", (uploaded,))
+    pg_admin.execute("DELETE FROM ops.schemas WHERE first_file = ANY(%s)", (uploaded,))   # schemas they set
     for k in uploaded:
         storage.s3_client().delete_object(Bucket=storage.settings.bucket, Key=k)
 
@@ -91,3 +92,16 @@ def test_upload_uses_the_users_own_key(nike):
     _, key, _ = nike
     with pytest.raises(upload.UploadRefused):
         upload.upload(NIKE, (key[0], "wrong-secret"), "kpis", "report.xlsx", _xlsx(1))
+
+
+@pytest.mark.integration
+def test_upload_runs_the_drift_check_and_a_type_change_waits_for_the_admin(nike, pg_admin):
+    session, key, uploaded = nike
+    first = upload.upload(NIKE, key, "kpis", "drift.xlsx", _xlsx(5))
+    second = upload.upload(NIKE, key, "kpis", "drift.xlsx", _xlsx("five"))     # a number sent as text
+    uploaded += [first.path, second.path]
+    assert not first.pending
+    assert ("type", "Impressions") in [(c[0], c[1]) for c in second.changes]
+    assert second.pending
+    status = pg_admin.execute("SELECT status FROM ops.file_registry WHERE path = %s", (second.path,)).fetchone()
+    assert status == ("pending",)                                       # out of every view until confirmed

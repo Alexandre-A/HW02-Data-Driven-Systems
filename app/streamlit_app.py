@@ -126,6 +126,14 @@ def upload_page(session) -> None:
             st.error(str(e))
             return
         st.success(f"Stored and registered: {stored.path}")
+        if stored.changes:
+            listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
+            if stored.pending:
+                st.warning("Its column types differ from what this source sent before, so it is **pending**: "
+                           "out of every view until the admin confirms or rejects it.\n\n" + listed)
+            else:
+                st.info("Its columns differ from what this source sent before (accepted; missing columns "
+                        "read as empty):\n\n" + listed)
         st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
 
 
