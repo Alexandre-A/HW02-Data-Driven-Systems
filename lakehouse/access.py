@@ -119,6 +119,10 @@ class Session:
             silver.register_silver_views(self.con)
             gold.register_gold_views(self.con)
 
+    def refresh(self) -> None:
+        """Pick up files registered since the session opened (every source), e.g. for the catalog."""
+        self._refresh(None)
+
     def run(self, sql: str) -> Result:
         """Run one query as this user. Refused or failed queries are logged too, then raised."""
         start = time.perf_counter()

@@ -1,0 +1,93 @@
+"""Uploads from the app: always into the user's own zone, never over an existing file."""
+import io
+import time
+from datetime import datetime, timezone
+
+import openpyxl
+import pytest
+
+from lakehouse import access, ops, storage, tenants, upload
+from lakehouse.access import User
+from lakehouse.arrival import watcher
+
+NIKE = User("ana", "nike", "analyst")
+ADMIN = User("admin", None, "admin")
+NOW = datetime(2026, 12, 18, 10, 15, 30, 123456, tzinfo=timezone.utc)
+
+
+# ---------- where a file goes (no stack needed) ----------
+
+def test_tenant_upload_goes_to_its_own_private_zone():
+    key = upload.key_for(NIKE, "kpis", "report.xlsx", NOW)
+    assert key.startswith("raw/private/tenant_id=nike/kpis/arrival_date=2026-12-18/report_")
+    assert key.endswith(".xlsx")
+    assert watcher.parse_key(key) is not None           # the watcher will register it
+
+
+def test_admin_upload_goes_to_the_public_zone():
+    assert upload.key_for(ADMIN, "news", "feed.jsonl", NOW).startswith("raw/public/news/arrival_date=2026-12-18/")
+
+
+def test_the_same_name_twice_gives_two_keys_in_upload_order():
+    first = upload.key_for(NIKE, "kpis", "report.xlsx", NOW)
+    second = upload.key_for(NIKE, "kpis", "report.xlsx", NOW.replace(microsecond=123457))
+    assert first != second and first < second         # silver: the later delivery wins
+
+
+@pytest.mark.parametrize("source, name", [
+    ("kpis", "it's.xlsx"), ("kpis", "a;b.csv"), ("kpis", "../x.csv"), ("kpis", "noextension"),
+    ("kpis", "virus.exe"), ("Kpis", "r.csv"), ("kpis AS SELECT 1;--", "r.csv"), ("", "r.csv"),
+])
+def test_unsafe_or_unreadable_uploads_are_refused(source, name):
+    with pytest.raises(upload.UploadRefused):
+        upload.key_for(NIKE, source, name, NOW)
+
+
+# ---------- against the stack ----------
+
+def _xlsx(impressions):
+    wb = openpyxl.Workbook()
+    wb.active.append(["Athlete", "Month", "Impressions", "Engagements", "Campaign"])
+    wb.active.append(["RCS", "2026-11", impressions, 1, "Upload test"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@pytest.fixture(scope="module")
+def nike(pg_admin):
+    try:
+        if not tenants.is_admin():
+            pytest.skip(".env does not hold the admin key")
+    except Exception:
+        pytest.skip("RustFS is not running")
+    ops.apply_schema()
+    key = tenants.add_tenant("nike") or tenants.rotate_key("nike")
+    time.sleep(1)
+    session = access.connect(NIKE, credentials=key)
+    uploaded = []
+    yield session, key, uploaded
+    session.close()
+    pg_admin.execute("DELETE FROM ops.file_registry WHERE path = ANY(%s)", (uploaded,))
+    for k in uploaded:
+        storage.s3_client().delete_object(Bucket=storage.settings.bucket, Key=k)
+
+
+@pytest.mark.integration
+def test_same_file_uploaded_twice_is_two_deliveries_and_the_latest_wins(nike, pg_admin):
+    session, key, uploaded = nike
+    first = upload.upload(NIKE, key, "kpis", "report.xlsx", _xlsx(111))
+    second = upload.upload(NIKE, key, "kpis", "report.xlsx", _xlsx(222))
+    uploaded += [first.path, second.path]
+    assert first.path != second.path
+    rows = pg_admin.execute("SELECT status FROM ops.file_registry WHERE path = ANY(%s)", (uploaded,)).fetchall()
+    assert rows == [("registered",), ("registered",)]                # registered at once, no watcher needed
+    got = session.run("SELECT impressions FROM silver_kpis WHERE campaign = 'Upload test'").rows
+    assert got == [(222,)]
+
+
+@pytest.mark.integration
+def test_upload_uses_the_users_own_key(nike):
+    _, key, _ = nike
+    with pytest.raises(upload.UploadRefused):
+        upload.upload(NIKE, (key[0], "wrong-secret"), "kpis", "report.xlsx", _xlsx(1))
