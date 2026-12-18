@@ -198,3 +198,18 @@ def test_provenance_columns_survive(bronze_lake):
     con = silver_con(bronze_lake)
     src, vis, tenant, day = con.execute("SELECT _source_file, visibility, tenant_id, arrival_date FROM silver_kpis").fetchone()
     assert src.endswith(key) and vis == "private" and tenant == "adidas" and day == date(2026, 12, 16)
+
+
+# ---------- values rescued in bronze ----------
+
+def test_silver_recovers_numbers_bronze_rescued(bronze_lake):
+    """A file sends Impressions as "4,530,829": bronze keeps BIGINT and rescues the text; silver reads it
+    back as 4530829 with values.to_type, and leaves what is not a number (N/A) empty."""
+    base = {"Athlete": "R. Silva", "Month": "2026-11", "Engagements": 10, "Campaign": "Nike Run 2026"}
+    bronze_lake.add("kpis", [{**base, "Impressions": 1000}], "csv", tenant="nike")
+    drifted = bronze_lake.add("kpis", [{**base, "Month": "2026-12", "Impressions": "4,530,829"},
+                                       {**base, "Month": "2026-10", "Impressions": "N/A"}], "csv", tenant="nike")
+    con = bronze_lake.bronze(rescue={drifted: {"Impressions": "BIGINT"}})
+    silver.register_silver_views(con)
+    got = dict(con.execute("SELECT strftime(month, '%Y-%m'), impressions FROM silver_kpis").fetchall())
+    assert got == {"2026-11": 1000, "2026-12": 4530829, "2026-10": None}

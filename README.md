@@ -41,8 +41,8 @@ Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
 | `lake up` | Creates the bucket, subscribes the webhook to `raw/`, applies `ops/schema.sql`. Safe to repeat. |
 | `lake datagen SOURCE [--format F] [--files N] [--rows N] [--tenant T] [--drift add\|drop\|type]` | Drops synthetic files into `raw/`. Any source in any format; `--drift` changes the schema. |
 | `lake watch` | Registers every file that lands in `raw/` (RustFS webhook) and checks its schema. Catches up on start. |
-| `lake drift list [--source S]` / `pending` | Schema changes noticed (column added, removed, new type) and the files waiting for a decision. |
-| `lake drift confirm FILE` / `reject FILE` | A file with a type change: back into the views, or quarantined. Admin only. |
+| `lake drift list [--source S]` | Schema changes noticed (column added, removed, sent with another type, and what was rescued). |
+| `lake drift reject FILE` | Quarantine a file: kept in `raw/`, never read. Admin only. |
 | `lake query "SQL"` | Runs one query over the `bronze_<source>` views. |
 | `lake shell` | Interactive SQL. Also `.status`, `.compact` / `.optimize <source> <zone> <day>`, `.quit`. |
 | `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95; Delta files per partition. |
@@ -142,40 +142,32 @@ COMPACT_WINDOW_MIN=5 COMPACT_MIN_P95_MS=200 COMPACT_QUIET_MIN=0.5 COMPACT_INTERV
 
 ### Schema drift
 
-When `lake watch` registers a file, it reads the file's columns (name and type, as DuckDB sees them)
-and compares them with the last accepted schema of the same source **and format** (formats type
-things differently: an Excel number is a `DOUBLE`, a JSON one a `BIGINT`). The first file sets it.
-Each difference goes to `ops.schema_changes`, with the file:
+When a file is registered (`lake watch`, or an upload in the app), its columns (name and type, as DuckDB
+reads them) are compared with the last accepted schema of the same **zone**, source and **format**: each
+tenant (and public) has its own reference, and formats type things differently (an Excel number is a
+`DOUBLE`, a JSON one a `BIGINT`). The first file sets it. Every difference goes to `ops.schema_changes`,
+with the file, and **no file waits for a decision**:
 
-- **added / removed column**: accepted on its own. Views read files by column name, so the column is
-  `NULL` where a file doesn't have it; it never leaves the view. The file's schema becomes the new
-  version in `ops.schemas`.
-- **type change**: one file would change the column's type for the whole view (numbers become
-  text). The file becomes **`pending`**: out of every view until an admin decides. A type change is
-  usually a value format problem (`"4,530,829"` for `4530829`): bronze stays raw, and silver, which
-  has a fixed type per column, converts values with `lakehouse/values.py`. The check counts with that
-  same rule how many of the file's values convert to the accepted type, so the admin decides knowing it:
-  `lake drift pending` → `Impressions BIGINT -> VARCHAR: 10/10 values convert to BIGINT`
-  (or `3/10 ..., 7 would be empty (NULL) in silver`).
-  - `lake drift confirm <file>` lets it in (`registered`). The accepted type stays the reference, so
-    the next file with plain numbers is not a change. `--new-reference` takes the file's types instead,
-    when the source changed for good.
-  - `lake drift reject <file>` keeps it out for good (`quarantined`: still in `raw/`, never read).
-  A confirmed type change can't be appended to the Delta table, so the policy leaves that partition
-  raw (`NOT no type drift`); it stays queryable.
-
-`values.to_type(expr, type)` reads numbers tolerantly, but only when the text is unambiguous:
-thousands with commas, spaces or (two or more groups) dots, with decimals after the other separator
-(`1,234.5`, `1.234,5`). A lone `4,5`, `"4.530"` in an integer column or `"12.5"` in one are not guessed:
-they become `NULL`, and count as not converted.
+- **added / removed column**: accepted. Views read files by column name, so the column is `NULL` where a
+  file doesn't have it. A removed + added pair with similar names is suggested as a rename (`matching.py`).
+- **type change** (a number sent as text): the column **keeps its type**. Bronze reads that file with its
+  values *rescued* (`bronze.rescued_sql`), like Databricks Auto Loader's rescued data column: a value that
+  fits the type exactly as it is is cast; any other is `NULL` in the column and kept, as it came, in
+  `_rescued_data` (JSON, e.g. `{"Impressions": "4,530,829"}`). Nothing is lost, the column's type never
+  changes because of one file, and the rows always fit the Delta table, so compaction never stops.
+  Bronze interprets nothing; **silver** reads rescued values back with `values.to_type`, the one rule for
+  turning text into a type (`"4,530,829"` → `4530829`; ambiguous text such as `4,5` stays empty).
+  The change is recorded with counts: `rescued 10/10, silver recovers 10`.
+- `lake drift reject <file>`: an admin **quarantines** a file that is plain wrong (`quarantined`: kept in
+  `raw/`, never read, even if it was compacted).
 
 ```bash
 uv run lake datagen kpis --tenant nike --format csv                 # reference
-uv run lake datagen kpis --tenant nike --format csv --drift add     # DRIFT kpis/csv: added channel VARCHAR
-uv run lake datagen kpis --tenant nike --format csv --drift type    # DRIFT ... type Impressions BIGINT -> VARCHAR, PENDING
-uv run lake drift list                                              # every change (PENDING / confirmed / rejected)
-uv run lake drift pending                                           # what waits for an admin
-uv run lake drift confirm kpis_..._xxxx.csv                         # or: reject
+uv run lake datagen kpis --tenant nike --format csv --drift type    # watcher: DRIFT … type Impressions BIGINT -> VARCHAR
+                                                                    #          RESCUED Impressions: 20 of 20 … silver recovers 20
+uv run lake drift list                                              # every change, with what was rescued
+uv run lake query "SELECT Impressions, _rescued_data FROM bronze_kpis WHERE _rescued_data IS NOT NULL"
+uv run lake drift reject kpis_..._xxxx.csv                          # quarantine one file
 ```
 
 ### Tenants
@@ -211,7 +203,7 @@ watcher; the others don't. The real middleware ignores the benchmark's sources (
 | E4 consistency | 4 readers + 1 uploader + compact/optimize/vacuum (retention 0), with and without leases |
 | E5 arrival | upload → registered → visible, through the RustFS webhook |
 | E6 policy | a queried and an unqueried partition: the middleware compacts only the first |
-| E7 drift | a scripted series of schema changes: decisions, conversion previews, rows in bronze |
+| E7 drift | a scripted series of schema changes: what is detected and rescued, compaction, quarantine |
 
 Each query is timed like `lake query` (view build + query) on a fresh DuckDB connection, 3–5 times
 (medians, interquartile range); every result is checked against the generated data.

@@ -6,6 +6,7 @@ say), and a file in a new format shows up as soon as READERS knows how to read i
 Partitions the middleware has compacted are read from their Delta table instead.
 """
 import io
+import re
 from collections import defaultdict
 from urllib.parse import urlparse
 
@@ -85,6 +86,43 @@ def read_files_sql(files: list[tuple[str, str]]) -> str:
     return " UNION ALL BY NAME ".join(READERS[fmt](paths) for fmt, paths in sorted(by_format.items()))
 
 
+# reference types a value can be checked against; anything fancier is left as it came
+SIMPLE_TYPE = re.compile(r"^[A-Z]+( WITH TIME ZONE)?(\(\d+(, ?\d+)?\))?$")
+
+
+def _ident(name: str) -> str:
+    """A SQL identifier. Column names come from uploaded files."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def rescued_sql(fmt: str, path: str, types: dict[str, str]) -> str:
+    """SQL reading one file that sent some columns with another type than their reference
+    ({column: reference type}). Each such column keeps its reference type: a value that fits it exactly
+    as it is (its text is the same once cast) is cast; any other is NULL there and kept, as it came, in
+    `_rescued_data` (JSON {column: original text}; NULL when nothing was rescued). Bronze interprets
+    nothing: making "4,530,829" a number is silver's job (values.to_type)."""
+    types = {c: t.upper() for c, t in types.items() if SIMPLE_TYPE.match(t.upper())}
+    if not types:
+        return read_files_sql([(fmt, path)])
+    fits = {c: f"(CAST(TRY_CAST({_ident(c)} AS {t}) AS VARCHAR) IS NOT DISTINCT FROM CAST({_ident(c)} AS VARCHAR))"
+            for c, t in types.items()}
+    casts = ", ".join(f"CASE WHEN {fits[c]} THEN TRY_CAST({_ident(c)} AS {t}) END AS {_ident(c)}"
+                      for c, t in types.items())
+    entries = ", ".join(f"{{'key': {_lit(c)}, 'value': CASE WHEN NOT {fits[c]} THEN CAST({_ident(c)} AS VARCHAR) END}}"
+                        for c in types)
+    rescued = f"nullif(CAST(to_json(map_from_entries(list_filter([{entries}], lambda e: e.value IS NOT NULL))) AS VARCHAR), '{{}}')"
+    return f"SELECT * REPLACE ({casts}), {rescued} AS _rescued_data FROM ({read_files_sql([(fmt, path)])})"
+
+
+def files_sql(files: list[tuple[str, str]], rescue: dict | None = None) -> str:
+    """read_files_sql, except the files in `rescue` ({path: {column: reference type}}): rescued_sql each."""
+    rescue = rescue or {}
+    plain = [f for f in files if f[1] not in rescue]
+    parts = ([read_files_sql(plain)] if plain else []) + \
+        [rescued_sql(fmt, path, rescue[path]) for fmt, path in files if path in rescue and fmt in READERS]
+    return " UNION ALL BY NAME ".join(p for p in parts if p)
+
+
 def zone_dir(zone: str) -> str:
     return "public" if zone == "public" else f"private/tenant_id={zone}"
 
@@ -95,15 +133,19 @@ def optimized_uri(root: str, zone: str, source: str) -> str:
 
 
 def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list[tuple],
-                          storage_options: dict | None = None, delta_versions: dict | None = None) -> None:
+                          storage_options: dict | None = None, delta_versions: dict | None = None,
+                          rescue: dict | None = None) -> None:
     """Create bronze_<source> for every source in `files`: (source, zone, format, key under root, status).
 
     A view joins two parts: raw files still 'registered', read in their own format, and the
     Delta table rows of files already 'compacted'. Both come from the same registry snapshot,
     so a file is read from exactly one of the two.
     `delta_versions` ({(source, zone): version}): the Delta version to read (default: the newest).
+    `rescue` ({key: {column: reference type}}): raw files that sent a column with another type (drift.py),
+    read with their values rescued (rescued_sql).
     """
     delta_versions = delta_versions or {}
+    rescue = {f"{root}/{k}": t for k, t in (rescue or {}).items()}
     raw = defaultdict(list)                                  # source -> [(format, path)]
     compacted = defaultdict(lambda: defaultdict(list))       # source -> zone -> [path]
     for source, zone, fmt, key, status in files:
@@ -117,7 +159,7 @@ def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list
         from deltalake import DeltaTable
 
     for source in sorted(set(raw) | set(compacted)):
-        parts = [read_files_sql(raw[source])] if raw[source] else []
+        parts = [files_sql(raw[source], rescue)] if raw[source] else []
         for zone, paths in compacted[source].items():
             # the Delta log says which Parquet files make up the current version; DuckDB reads them
             # (arrival_date, the partition column, is in their folder name)
@@ -157,7 +199,7 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
     `zones` ("public" and/or tenant ids, default: all) limits the views to files of those zones:
     a tenant's connection can only read its own zone and public, so other zones must stay out.
 
-    Only files 'registered' or 'compacted' are read: a 'pending' file (schema change waiting for its
+    Only files 'registered' or 'compacted' are read: a 'pending' file (older drift rule, waiting for its
     owner) or a 'quarantined' one would put rows the silver layer can't map into every query.
     """
     from lakehouse import leases
@@ -177,13 +219,25 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
         ).fetchall()
         # lease the Delta versions these views read, so vacuum keeps their files (leases.py)
         leases.lease(pg, leases.holder(con), {(s, z): v for s, z, v in versions})
+        # raw files that sent a column with another type than its reference: read with rescue (drift.py)
+        rescues = pg.execute(
+            "SELECT r.source, c.path, c.column_name, c.old_type FROM ops.schema_changes c "
+            "JOIN ops.file_registry r USING (path) WHERE c.change = 'type' AND r.status = 'registered' "
+            "AND (%s::text[] IS NULL OR r.source = ANY(%s)) AND (%s::text[] IS NULL OR r.zone = ANY(%s)) "
+            "ORDER BY c.path, c.column_name",
+            (sources, sources, zones, zones),
+        ).fetchall()
     by_source = defaultdict(list)
     for row in files:
         by_source[row[0]].append(row)
+    rescue = defaultdict(lambda: defaultdict(dict))          # source -> key -> {column: reference type}
+    for source, path, column, reference in rescues:
+        rescue[source][path][column] = reference
     for source, rows in by_source.items():
-        state = (rows, sorted(v for v in versions if v[0] == source))
+        state = (rows, sorted(v for v in versions if v[0] == source),
+                 sorted((k, sorted(t.items())) for k, t in rescue[source].items()))
         if built.get(source) != state:
             register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options(),
-                                  {(s, z): v for s, z, v in versions if s == source})
+                                  {(s, z): v for s, z, v in versions if s == source}, dict(rescue[source]))
             built[source] = state
     return built

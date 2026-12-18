@@ -6,7 +6,7 @@
   E4 consistency   4 readers + 1 uploader + compact/optimize/vacuum (retention 0) in a loop, with and without leases
   E5 arrival       upload -> registered -> visible in an open session, through the RustFS webhook and the watcher
   E6 policy        a queried (hot) and an unqueried (cold) partition; the middleware off, then on
-  E7 drift         a scripted series of schema changes: decisions, conversion previews and query results
+  E7 drift         a scripted series of schema changes: what is detected, what is rescued, compaction, quarantine
 
 Method. Every query is timed like `lake query`: view (re)build + query, on a fresh DuckDB connection
 (no client cache carried over), REPEAT times; we report medians and the interquartile range. Every
@@ -548,12 +548,14 @@ def policy(out, run, quick):
 # ---------- E7 ----------
 
 def drift(out, run, quick):
-    """A scripted series of files of one source, each injecting one schema change. For each: the decision
-    (accepted / pending), the conversion preview of type changes, and that bronze only shows the files
-    it should. Then an admin confirms one pending file (keeping the reference) and rejects the other."""
+    """A scripted series of files of one source, each bringing one schema change. For each: what the
+    detector saw, that the file went straight in (no decision needed), the counts of a type change (values
+    that fit as they are / silver recovers), and that bronze shows every row and rescues the right number
+    of values. Then the partition is compacted (a type change must not block it) and one file quarantined."""
     from datagen.generate import FORMATS, drift as change
     from lakehouse import drift as detector
     from lakehouse.arrival.watcher import RawFile
+    from lakehouse.middleware import compact
 
     source, day = f"bench_{run}_drift", date.today()
     base = rows("kpis", 8, 10, seed=9)
@@ -564,54 +566,61 @@ def drift(out, run, quick):
             r["Impressions"] = "N/A"
         return out_rows
 
-    script = [  # (file, rows, expected change kinds, expected status, expected preview (convert, total))
-        ("base", base[0], set(), "registered", None),
-        ("same", base[1], set(), "registered", None),
-        ("add_column", change(base[2], "add"), {"added"}, "registered", None),
-        ("back_to_base", base[3], {"removed"}, "registered", None),
-        ("numbers_as_text", change(base[4], "type"), {"type"}, "pending", (10, 10)),
-        ("text_with_junk", junk(base[5]), {"type"}, "pending", (8, 10)),
-        ("base_again", base[6], set(), "registered", None),
+    script = [  # (file, rows, expected change kinds, expected counts (values, fit, silver recovers))
+        ("base", base[0], set(), None),
+        ("same", base[1], set(), None),
+        ("add_column", change(base[2], "add"), {"added"}, None),
+        ("back_to_base", base[3], {"removed"}, None),
+        ("numbers_as_text", change(base[4], "type"), {"type"}, (10, 0, 10)),
+        ("text_with_junk", junk(base[5]), {"type"}, (10, 0, 8)),
+        ("base_again", base[6], set(), None),
     ]
-    con, visible, correct = bronze.duck(), 0, 0
+    def counts_now():
+        """(rows, rescued values) in bronze now; no file rescued anything yet: no _rescued_data column."""
+        c = bronze.duck()
+        bronze.refresh(c, [source])
+        has = "_rescued_data" in {r[0] for r in c.execute(f"DESCRIBE bronze_{source}").fetchall()}
+        got = c.execute(f"SELECT count(*), {'count(_rescued_data)' if has else '0'} FROM bronze_{source}").fetchone()
+        close(c)
+        return got
+
+    con, visible, rescued, correct, keys = bronze.duck(), 0, 0, 0, {}
     with ops.connect() as pg:
         pg.autocommit = True
-        for i, (name, batch, kinds, status, preview) in enumerate(script):
+        for i, (name, batch, kinds, expected) in enumerate(script):
             key = f"bench/raw/public/{source}/arrival_date={day}/{i:02d}_{name}.csv"
+            keys[name] = key
             blob = FORMATS["csv"](batch)
             _s3().put_object(Bucket=settings.bucket, Key=key, Body=blob)
             register([(key, blob)], source, "csv", day)
             start = time.perf_counter()
             changes = detector.check(pg, con, ROOT, RawFile(key, "public", source, day, "csv"))
             ms = (time.perf_counter() - start) * 1000
-            got_status = pg.execute("SELECT status FROM ops.file_registry WHERE path = %s", (key,)).fetchone()[0]
-            got_preview = next(((ok, total) for p, _, _, total, ok in detector.pending(pg) if p == key), None)
-            ok = {c[0] for c in changes} == kinds and got_status == status and got_preview == preview
+            status = pg.execute("SELECT status FROM ops.file_registry WHERE path = %s", (key,)).fetchone()[0]
+            got = next(((t, f, r) for _, _, t, f, r in detector.type_changes(pg, key)), None)
+            ok = {c[0] for c in changes} == kinds and status == "registered" and got == expected
             correct += ok
-            visible += len(batch) if got_status == "registered" else 0
-            n = measure(source, COUNT)[2][0][0]
-            out("decision_ok", int(ok), "bool", name, i, note=f"changes {sorted(c[0] for c in changes)}, {got_status}"
-                + (f", preview {got_preview[0]}/{got_preview[1]}" if got_preview else ""))
+            visible += len(batch)
+            rescued += (got[0] - got[1]) if got else 0
+            n, r = counts_now()
+            out("decision_ok", int(ok), "bool", name, i, note=f"changes {sorted(c[0] for c in changes)}, {status}"
+                + (f", {got[0]} values: {got[1]} fit, {got[0] - got[1]} rescued, silver recovers {got[2]}" if got else ""))
             out("check_ms", round(ms, 1), "ms", name, i)
-            out("bronze_rows_ok", int(n == visible), "bool", name, i, note=f"{n} rows visible, {visible} expected")
-        out.say(f"{correct}/{len(script)} decisions as expected")
+            out("bronze_rows_ok", int(n == visible and r == rescued), "bool", name, i,
+                note=f"{n} rows ({visible} expected), {r} rescued ({rescued} expected)")
+        out.say(f"{correct}/{len(script)} files as expected, none waiting for a decision")
 
-        pending = sorted(p for p, *_ in detector.pending(pg))
-        detector.confirm(pg, con, ROOT, pending[0].rsplit("/", 1)[-1], "bench")          # numbers_as_text
-        detector.reject(pg, pending[1].rsplit("/", 1)[-1], "bench")                      # text_with_junk
-        visible += 10
+        with ops.connect() as pgc:                                       # a type change must not block compaction
+            files, _ = compact.compact(con, pgc, ROOT, source, "public", day, storage.delta_options())
+        n, r = counts_now()
+        out("compacted_rows_ok", int(n == visible and r == rescued), "bool",
+            note=f"{files} files compacted; {n} rows, {r} rescued after compaction")
+        detector.reject(pg, keys["text_with_junk"].rsplit("/", 1)[-1], "bench")
         n = measure(source, COUNT)[2][0][0]
-        out("after_decisions_rows_ok", int(n == visible), "bool", note=f"{n} rows, {visible} expected")
-        key = f"bench/raw/public/{source}/arrival_date={day}/{len(script):02d}_base_after_confirm.csv"
-        blob = FORMATS["csv"](base[7])
-        _s3().put_object(Bucket=settings.bucket, Key=key, Body=blob)
-        register([(key, blob)], source, "csv", day)
-        after = detector.check(pg, con, ROOT, RawFile(key, "public", source, day, "csv"))
-        out("reference_kept", int(not any(c[0] == "type" for c in after)), "bool",
-            note="a normal file after the confirm is not a type change (keep_reference)")
+        out("quarantine_rows_ok", int(n == visible - 10), "bool", note=f"{n} rows after quarantining one file")
     close(con)
-    out.say(f"after confirm/reject: rows {'ok' if n == visible else 'WRONG'}, reference kept: "
-            f"{'yes' if not any(c[0] == 'type' for c in after) else 'NO'}")
+    out.say(f"compaction with rescued values: {'ok' if r == rescued else 'WRONG'}; quarantine: "
+            f"{'ok' if n == visible - 10 else 'WRONG'}")
     cleanup([source])
 
 

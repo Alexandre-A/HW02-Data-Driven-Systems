@@ -88,12 +88,3 @@ def delta_partitions(root: str, storage_options: dict | None = None, sources: li
         out += [(source, zone, day, files, total) for day, (files, total) in sorted(per_day.items())]
     return out
 
-
-def type_drift(sources: list[str] | None = None) -> set[tuple]:
-    """(source, zone, arrival_date) of partitions with a raw file that changed a column's type."""
-    with ops.connect() as con:
-        return set(con.execute("""
-            SELECT DISTINCT r.source, r.zone, r.arrival_date
-            FROM ops.schema_changes c JOIN ops.file_registry r USING (path)
-            WHERE c.change = 'type' AND r.status = 'registered'
-        """).fetchall())

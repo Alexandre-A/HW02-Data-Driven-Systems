@@ -90,15 +90,21 @@ CREATE TABLE IF NOT EXISTS ops.schema_changes (
     old_type     TEXT,
     new_type     TEXT
 );
--- A type change waits for an admin: its file is 'pending' (out of every view) until confirmed
--- (back to 'registered') or rejected ('quarantined', kept in raw/ but never read).
-ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolution  TEXT;   -- confirmed | rejected
+-- An admin may quarantine a file (`lake drift reject`: kept in raw/, never read): recorded here.
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolution  TEXT;   -- rejected (older rows: confirmed)
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_by TEXT;
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
--- For a type change: how many of the file's values convert to the accepted type (values.to_type, the
--- rule silver converts with). Shown to the admin before deciding.
+-- For a type change: how many of the file's values there are, how many fit the reference type as they
+-- are (the rest is rescued in bronze), and how many silver's values.to_type recovers.
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS values_total     INT;
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS values_converted INT;
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS values_fit       INT;   -- fit as they are (the rest is rescued)
+-- Files an admin quarantined (`lake drift reject`), with or without a schema change.
+CREATE TABLE IF NOT EXISTS ops.quarantine (
+    path  TEXT PRIMARY KEY REFERENCES ops.file_registry (path) ON DELETE CASCADE,
+    by    TEXT NOT NULL,
+    at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- deleting a file from the registry (tests, offboarding) takes its changes with it
 ALTER TABLE ops.schema_changes DROP CONSTRAINT IF EXISTS schema_changes_path_fkey;
 ALTER TABLE ops.schema_changes ADD CONSTRAINT schema_changes_path_fkey

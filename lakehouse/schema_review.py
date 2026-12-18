@@ -1,16 +1,15 @@
-"""The admin's review of schema drift (detected by drift.py at arrival): what waits, what it would
-change, and the decision.
+"""Schema drift review (detected by drift.py at arrival): what changed, what it reaches, and quarantine.
 
-- pending: files held out of every view because a column changed type, with the changes, the zone
-  and who that zone reaches (one tenant, or every tenant for public data).
-- affected: the views a source feeds, bottom up (bronze -> silver -> gold), from the same
-  dependency lists the lineage graph uses. Source level: every view that reads the source.
-- confirm / reject: P1's drift.confirm / drift.reject, recorded with the admin's name.
+No file waits for a decision: a column sent with another type keeps its type, and the values that don't
+fit are rescued in bronze (`_rescued_data`) and read back by silver (values.to_type).
 
-Pending files and their decision are the admin's (until a confirmed type change keeps the canonical
-type: see the plan's postponed value fix). The history is shown to a tenant for its own zone only.
+- history: every change, with how many values were rescued and how many silver recovers; a tenant sees
+  its own zone only.
+- affected: the views a source feeds, bottom up (bronze -> silver -> gold), from the same dependency
+  lists the lineage graph uses. Source level: every view that reads the source.
+- reject: quarantine a file that is plain wrong (P1's drift.reject), the admin only.
 """
-from lakehouse import bronze, drift, gold, ops, silver
+from lakehouse import drift, gold, ops, silver
 from lakehouse.access import User
 from lakehouse.activity import admin_only
 from lakehouse.config import settings
@@ -41,25 +40,9 @@ def _rows(sql: str, params: tuple = ()) -> list[dict]:
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-def pending(user: User) -> list[dict]:
-    """Files waiting for a decision, oldest first, each with its type changes and what it reaches."""
-    admin_only(user)
-    rows = _rows("""
-        SELECT r.path, r.zone, r.source, r.format, r.registered_at,
-               array_agg(ARRAY[c.column_name, c.old_type, c.new_type] ORDER BY c.id) AS changes
-        FROM ops.file_registry r JOIN ops.schema_changes c USING (path)
-        WHERE r.status = 'pending' AND c.change = 'type'
-        GROUP BY r.path, r.zone, r.source, r.format, r.registered_at
-        ORDER BY r.registered_at, r.path""")
-    for r in rows:
-        r["changes"] = [tuple(c) for c in r["changes"]]
-        r["reaches"] = reaches(r["zone"])
-        r["affected"] = affected(r["source"])
-    return rows
-
-
 def history(user: User, limit: int = 200) -> list[dict]:
-    """Every schema change, newest first: added / removed (accepted on arrival) and type (decided).
+    """Every schema change, newest first: added / removed (accepted) and type (values rescued), with the
+    counts of a type change: values, values that fit as they are, values silver recovers.
     A tenant gets its own zone's only; the admin every zone."""
     zone = None if user.tenant is None and user.role == "admin" else user.tenant
     if zone is None and not (user.tenant is None and user.role == "admin"):
@@ -67,23 +50,17 @@ def history(user: User, limit: int = 200) -> list[dict]:
     return _rows("""
         SELECT c.ts, r.zone, c.source, c.format, c.change, c.column_name AS column, c.old_type, c.new_type,
                regexp_replace(c.path, '^.*/', '') AS file,
-               CASE WHEN r.status = 'pending' THEN 'pending'
-                    WHEN c.change = 'type' THEN coalesce(c.resolution, '') ELSE 'accepted' END AS state,
+               CASE WHEN r.status = 'quarantined' THEN 'quarantined'
+                    WHEN c.change = 'type' THEN 'rescued' ELSE 'accepted' END AS state,
+               c.values_total, c.values_fit, c.values_converted,
                c.resolved_by, c.resolved_at, c.path
         FROM ops.schema_changes c JOIN ops.file_registry r USING (path)
         WHERE %s::text IS NULL OR r.zone = %s
         ORDER BY c.id DESC LIMIT %s""", (zone, zone, limit))
 
 
-def confirm(user: User, path: str, root: str | None = None) -> str:
-    """Accept the file's new schema for its zone: the file enters the views."""
-    admin_only(user)
-    with ops.connect() as pg:
-        return drift.confirm(pg, bronze.duck(), root or f"s3://{settings.bucket}", path, user.username)
-
-
 def reject(user: User, path: str) -> str:
-    """Keep the file out for good ('quarantined': still in raw/, never read)."""
+    """Quarantine a file for good ('quarantined': still in raw/, never read)."""
     admin_only(user)
     with ops.connect() as pg:
         return drift.reject(pg, path, user.username)

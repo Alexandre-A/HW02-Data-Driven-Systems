@@ -56,7 +56,7 @@ class Uploaded:
     path: str
     source: str
     changes: list = field(default_factory=list)     # drift.diff rows: (change, column, old type, new type)
-    pending: bool = False                           # a type change: out of the views until the admin decides
+    rescued: list = field(default_factory=list)     # drift.type_changes rows: (column, type, values, fit, recovered)
 
 
 def upload(user: User, credentials: tuple[str, str] | None, source: str, filename: str, data: bytes) -> Uploaded:
@@ -76,8 +76,9 @@ def upload(user: User, credentials: tuple[str, str] | None, source: str, filenam
         raise UploadRefused("The storage refused the upload.") from e
     with ops.connect() as pg:
         f = watcher.register(pg, key, len(data), put.get("ETag", ""))
-    changes = []
+    changes, rescued = [], []
     if f is not None:                   # registered now by us (not already by the watcher)
         with ops.connect() as pg:       # the platform reads the file's columns, like the watcher
             changes = drift.check(pg, bronze.duck(), f"s3://{settings.bucket}", f)
-    return Uploaded(key, source, changes, drift.needs_confirmation(changes))
+            rescued = drift.type_changes(pg, key)
+    return Uploaded(key, source, changes, rescued)

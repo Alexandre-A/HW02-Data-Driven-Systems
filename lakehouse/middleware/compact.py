@@ -20,9 +20,12 @@ from lakehouse import bronze, leases
 
 
 def write_delta(duck: duckdb.DuckDBPyConnection, root: str, source: str, zone: str,
-                files: list[tuple[str, str]], storage_options: dict | None = None) -> int:
-    """Append the rows of (format, key) files to the source's Delta table. Returns the new version."""
-    rows = duck.sql(bronze.read_files_sql([(fmt, f"{root}/{key}") for fmt, key in files])).to_arrow_table()
+                files: list[tuple[str, str]], storage_options: dict | None = None, rescue: dict | None = None) -> int:
+    """Append the rows of (format, key) files to the source's Delta table. Returns the new version.
+    `rescue` ({key: {column: reference type}}): files that sent a column with another type, read with
+    their values rescued exactly as the bronze view reads them (bronze.rescued_sql), so they fit the table."""
+    rescue = {f"{root}/{k}": t for k, t in (rescue or {}).items()}
+    rows = duck.sql(bronze.files_sql([(fmt, f"{root}/{key}") for fmt, key in files], rescue)).to_arrow_table()
     uri = bronze.optimized_uri(root, zone, source)
     write_deltalake(uri, rows, mode="append", partition_by=["arrival_date"], schema_mode="merge",
                     storage_options=storage_options)
@@ -43,7 +46,12 @@ def compact(duck: duckdb.DuckDBPyConnection, pg, root: str, source: str, zone: s
         readable = [(fmt, key) for fmt, key in files if fmt in bronze.READERS]
         if not readable:
             return 0, None
-        version = write_delta(duck, root, source, zone, readable, storage_options)   # 1. atomic Delta commit
+        rescue = {}
+        for path, column, reference in pg.execute(
+                "SELECT path, column_name, old_type FROM ops.schema_changes WHERE path = ANY(%s) AND change = 'type'",
+                ([key for _, key in readable],)).fetchall():
+            rescue.setdefault(path, {})[column] = reference
+        version = write_delta(duck, root, source, zone, readable, storage_options, rescue)   # 1. atomic Delta commit
         pg.execute("UPDATE ops.file_registry SET status = 'compacted' WHERE path = ANY(%s)",    # 2. then the swap
                    ([key for _, key in readable],))
         record_version(pg, source, zone, version)

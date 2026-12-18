@@ -14,7 +14,7 @@ import contextvars
 
 import duckdb
 
-from lakehouse import reference
+from lakehouse import reference, values
 
 PROVENANCE = "arrival_date, tenant_id, visibility, _source_file"
 
@@ -98,19 +98,25 @@ def _quote(name: str) -> str:
 
 
 def _pick(cols: dict, names: list[str], cast: str | None = None) -> str:
-    """COALESCE of the columns among `names` that exist (NULL if none), optionally TRY_CAST. A column
-    an admin accepted as a rename of one of `names` counts too, but only for rows of its zone."""
+    """COALESCE of the columns among `names` that exist (NULL if none), optionally converted to `cast`. A
+    column an admin accepted as a rename of one of `names` counts too, but only for rows of its zone.
+
+    Converting uses values.to_type, the one rule shared with the drift check: numbers sent as text with
+    thousands separators ("4,530,829") become numbers. And when bronze rescued a value that didn't fit the
+    column's type (`_rescued_data`, see bronze.rescued_sql), it is read back from there with the same rule."""
     present = [_quote(cols[n][0]) for n in names if n in cols]
     renames = _RENAMES.get()
     for new, zone in [r for n in names for r in renames.get(n, [])]:
         if new.lower() in cols:
             z = zone.replace("'", "''")
             present.append(f"(CASE WHEN coalesce(tenant_id, 'public') = '{z}' THEN {_quote(cols[new.lower()][0])} END)")
-    expr = present[0] if len(present) == 1 else f"COALESCE({', '.join(present)})" if present else "NULL"
-    if cast and present:
-        expr = f"TRY_CAST({expr} AS {cast})" if len(present) == 1 else \
-            f"COALESCE({', '.join(f'TRY_CAST({p} AS {cast})' for p in present)})"
-    return expr
+    if cast and present and "_rescued_data" in cols:
+        present += [f"(_rescued_data->>'{cols[n][0].replace(chr(39), chr(39) * 2)}')" for n in names if n in cols]
+    if not present:
+        return "NULL"
+    if cast:
+        present = [values.to_type(p, cast) for p in present]
+    return present[0] if len(present) == 1 else f"COALESCE({', '.join(present)})"
 
 
 def _bronze_views(con) -> set[str]:

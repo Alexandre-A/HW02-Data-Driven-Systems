@@ -61,13 +61,6 @@ def test_every_source_can_drift():
             assert [k for k in r[0] if type(r[0][k]) is not type(changed[k])] != []   # a number became text
 
 
-def test_only_a_type_change_needs_confirmation():
-    from lakehouse.drift import needs_confirmation
-
-    assert not needs_confirmation([("added", "c", None, "DOUBLE"), ("removed", "b", "VARCHAR", None)])
-    assert needs_confirmation([("added", "c", None, "DOUBLE"), ("type", "a", "BIGINT", "VARCHAR")])
-
-
 # ---------- integration: needs Postgres ----------
 
 @pytest.fixture
@@ -109,7 +102,9 @@ def status(path):
         return pg.execute("SELECT status FROM ops.file_registry WHERE path = %s", (path,)).fetchone()[0]
 
 
-def test_type_change_waits_for_confirm_and_reject(registry, tmp_path):
+def test_a_type_change_lets_the_file_in_and_counts_its_values(registry, tmp_path):
+    """No decision needed: the file is read at once; the change is recorded with how many of its values
+    fit the reference type as they are, and how many silver's conversion recovers."""
     import psycopg
 
     from lakehouse import drift
@@ -126,16 +121,14 @@ def test_type_change_waits_for_confirm_and_reject(registry, tmp_path):
         assert status(added.path) == "registered"                        # added: accepted on its own
 
         assert "type" in [c[0] for c in drift.check(pg, con, root, typed)]
-        assert status(typed.path) == "pending"                            # type: waits
-        assert "type" in [c[0] for c in drift.check(pg, con, root, typed2)]   # compared with the accepted schema
-
-        drift.reject(pg, "typed2.csv", "test")
-        assert status(typed2.path) == "quarantined"
-        drift.confirm(pg, con, root, "typed.csv", "test")                 # keep_reference: Impressions stays BIGINT
-        assert status(typed.path) == "registered"
+        assert status(typed.path) == "registered"                        # type: in at once, no decision
+        assert drift.type_changes(pg, typed.path) == [("Impressions", "BIGINT", 3, 0, 3)]   # 0 fit, silver gets 3
+        assert "type" in [c[0] for c in drift.check(pg, con, root, typed2)]   # the reference type stays
         normal = registry("normal")
-        assert drift.check(pg, con, root, normal) == []                   # numbers again: no alarm
-        assert status(normal.path) == "registered"
+        assert drift.check(pg, con, root, normal) == []                   # numbers again: no change
+
+        drift.reject(pg, "typed2.csv", "test")                           # quarantine by hand
+        assert status(typed2.path) == "quarantined"
 
 
 def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
@@ -155,12 +148,15 @@ def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
         assert drift.check(pg, con, root, registry("public_first", "type", tenant=None)) == []
         typed = registry("adidas_typed", "type", tenant="adidas")
         assert "type" in [c[0] for c in drift.check(pg, con, root, typed)]
-        assert status(typed.path) == "pending"
-        drift.confirm(pg, con, root, "adidas_typed.csv", "test")
-        assert drift.check(pg, con, root, registry("nike_plain")) == []         # adidas's confirm left nike alone
+        assert status(typed.path) == "registered"
+        assert drift.check(pg, con, root, registry("nike_plain")) == []         # adidas's change left nike alone
 
 
-def test_confirm_with_a_new_reference_takes_the_files_types(registry, tmp_path):
+def test_counts_tell_what_fits_what_silver_recovers_and_what_is_lost(registry, tmp_path):
+    """A column sent as text with "N/A", "12" and "13": 2 fit BIGINT as they are, 1 is only rescued."""
+    import csv
+    import io
+
     import psycopg
 
     from lakehouse import drift
@@ -171,30 +167,7 @@ def test_confirm_with_a_new_reference_takes_the_files_types(registry, tmp_path):
     root = str(tmp_path)
     with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
         drift.check(pg, con, root, registry("base"))
-        drift.check(pg, con, root, registry("typed", "type"))
-        drift.confirm(pg, con, root, "typed.csv", "test", keep_reference=False)   # the source really changed
-        assert drift.check(pg, con, root, registry("text", "type")) == []        # text is the reference now
-
-
-def test_pending_shows_how_many_values_convert(registry, tmp_path):
-    """The preview counts with values.to_type, the rule silver converts with."""
-    import psycopg
-
-    from lakehouse import drift
-    from lakehouse.config import settings
-
-    con = duckdb.connect()
-    prepare(con)
-    root = str(tmp_path)
-    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
-        drift.check(pg, con, root, registry("base"))
-        typed = registry("typed", "type")                                  # "12,345,678": all convert
-        drift.check(pg, con, root, typed)
-        junk = registry("junk", "type")                                    # 1 "N/A" and 2 plain numbers
-        import csv
-        import io
-
-        path = tmp_path / junk.path
+        junk = registry("junk", "type")
         rows = list(csv.DictReader(io.StringIO((tmp_path / registry("plain").path).read_text())))
         for row, value in zip(rows, ["N/A", "12", "13"]):
             row["Impressions"] = value
@@ -202,8 +175,72 @@ def test_pending_shows_how_many_values_convert(registry, tmp_path):
         writer = csv.DictWriter(buf, rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
-        path.write_text(buf.getvalue())
+        (tmp_path / junk.path).write_text(buf.getvalue())
         drift.check(pg, con, root, junk)
-        preview = {p: (col, old, total, ok) for p, col, old, total, ok in drift.pending(pg)}
-    assert preview[typed.path] == ("Impressions", "BIGINT", 3, 3)
-    assert preview[junk.path][2:] == (3, 2)
+        assert drift.type_changes(pg, junk.path) == [("Impressions", "BIGINT", 3, 2, 2)]
+
+
+# ---------- rescued data in bronze (no Postgres) ----------
+
+def kpis_files(tmp_path, kinds):
+    files = []
+    for kind in kinds:
+        key = f"raw/private/tenant_id=nike/kpis/arrival_date=2026-12-18/{kind}.csv"
+        (tmp_path / key).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / key).write_bytes(make_file("kpis", "csv", random.Random(5), 3, NOW, "nike", kind))
+        files.append(("kpis", "nike", "csv", key, "registered"))
+    return files
+
+
+def test_bronze_keeps_the_type_and_rescues_values_that_do_not_fit(tmp_path):
+    """"12,345,678" in a BIGINT column: NULL there, and kept as it came in _rescued_data."""
+    files = kpis_files(tmp_path, [None, "type"])
+    con = duckdb.connect()
+    prepare(con)
+    register_bronze_views(con, str(tmp_path), files, rescue={files[1][3]: {"Impressions": "BIGINT"}})
+    types = dict(con.execute("SELECT column_name, column_type FROM (DESCRIBE bronze_kpis)").fetchall())
+    assert types["Impressions"] == "BIGINT"
+    drifted = con.execute("SELECT Impressions, _rescued_data->>'Impressions' FROM bronze_kpis "
+                          "WHERE _source_file LIKE '%type.csv'").fetchall()
+    assert len(drifted) == 3 and all(n is None and "," in text for n, text in drifted)     # nothing lost
+    normal = con.execute("SELECT count(Impressions), count(_rescued_data) FROM bronze_kpis "
+                         "WHERE _source_file LIKE '%None.csv'").fetchall()[0]
+    assert normal == (3, 0)
+
+
+def test_values_that_fit_exactly_are_not_rescued(tmp_path):
+    """In a text column, "12" fits BIGINT as it is; "12.0" and "abc" would need interpreting (or can't
+    be numbers at all), so they are rescued as they came. An empty value stays empty."""
+    from lakehouse.bronze import rescued_sql
+
+    path = tmp_path / "x.csv"
+    path.write_text("Impressions,n\n12,1\n12.0,2\nabc,3\n,4\n")
+    con = duckdb.connect()
+    prepare(con)
+    rows = con.execute(f"SELECT Impressions, _rescued_data->>'Impressions' "
+                       f"FROM ({rescued_sql('csv', str(path), {'Impressions': 'BIGINT'})}) ORDER BY n").fetchall()
+    assert rows == [(12, None), (None, "12.0"), (None, "abc"), (None, None)]
+
+
+def test_rescue_quotes_column_names():
+    from lakehouse.bronze import rescued_sql
+
+    sql = rescued_sql("csv", "x.csv", {'a"b': "BIGINT", "c": "STRUCT(x INT)"})   # odd name; non-simple type skipped
+    assert '"a""b"' in sql and "STRUCT" not in sql
+
+
+def test_a_file_with_rescued_values_compacts_into_delta(tmp_path):
+    """Its rows fit the Delta table's types, so compaction never stops at a type change."""
+    from deltalake import DeltaTable
+
+    from lakehouse.bronze import optimized_uri
+    from lakehouse.middleware.compact import write_delta
+
+    files = kpis_files(tmp_path, [None, "type"])
+    con = duckdb.connect()
+    prepare(con)
+    write_delta(con, str(tmp_path), "kpis", "nike", [("csv", files[0][3])])
+    write_delta(con, str(tmp_path), "kpis", "nike", [("csv", files[1][3])], rescue={files[1][3]: {"Impressions": "BIGINT"}})
+    table = DeltaTable(optimized_uri(str(tmp_path), "nike", "kpis")).to_pyarrow_table()
+    assert str(table.schema.field("Impressions").type) == "int64"
+    assert table.column("_rescued_data").null_count == 3                  # only the drifted file's rows

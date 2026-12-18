@@ -54,7 +54,3 @@ def test_optimizes_a_delta_partition_with_enough_files():
     got = decide_optimize([("news", "public", DAY, 12, 0), ("kpis", "nike", DAY, 3, 0), ("x", "public", DAY, 1, 0)], cfg)
     assert [(d.source, d.compact) for d in got] == [("news", True), ("kpis", False)]   # 1 file: nothing to do
 
-
-def test_a_partition_with_a_type_change_is_left_raw():
-    d = decide([part("news", 500)], {"news": (3, 2000)}, Cfg(), NOW, {("news", "public", DAY)})[0]
-    assert not d.compact and "NOT no type drift" in d.why

@@ -44,12 +44,13 @@ class Lake:
         self.files.append((source, tenant or "public", fmt, key, "registered"))
         return key
 
-    def bronze(self) -> duckdb.DuckDBPyConnection:
-        """A DuckDB connection with the bronze views of every file written so far."""
+    def bronze(self, rescue: dict | None = None) -> duckdb.DuckDBPyConnection:
+        """A DuckDB connection with the bronze views of every file written so far. `rescue`: files with a
+        type change ({key: {column: reference type}}), read with their values rescued (bronze.rescued_sql)."""
         con = duckdb.connect()
         prepare(con)
         if self.files:
-            register_bronze_views(con, str(self.root), self.files)
+            register_bronze_views(con, str(self.root), self.files, rescue=rescue)
         return con
 
 

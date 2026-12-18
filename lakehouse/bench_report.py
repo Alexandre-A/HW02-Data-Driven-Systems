@@ -236,8 +236,11 @@ def findings(rows: list[dict]) -> list[str]:
                    f"unqueried one ({left.get('cold')}); hot queries went from {ms(max(hot[:3]))} to {ms(hot[-1])}.")
     ok = pick(rows, "drift", "decision_ok")
     if ok:
-        out.append(f"E7: {sum(vals(ok)):.0f}/{len(ok)} drift decisions as expected; bronze showed the right rows after "
-                   f"every file: {'yes' if all(v == 1 for v in vals(pick(rows, 'drift', 'bronze_rows_ok'))) else 'no'}.")
+        comp = pick(rows, "drift", "compacted_rows_ok")
+        out.append(f"E7: {sum(vals(ok)):.0f}/{len(ok)} files handled as expected with no decision needed; bronze rows and "
+                   f"rescued values right after every file: "
+                   f"{'yes' if all(v == 1 for v in vals(pick(rows, 'drift', 'bronze_rows_ok'))) else 'no'}; "
+                   f"compaction with rescued values: {'yes' if comp and comp[0]['value'] == '1' else 'no'}.")
     return out
 
 
@@ -333,18 +336,18 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
         lines.append("\nThresholds (lowered for a short run): "
                      + ", ".join(f"{r['variant']}={r['value']}" for r in pick(rows, "policy", "threshold")) + ".\n")
     if pick(rows, "drift", "decision_ok"):
-        lines += ["## E7 · Schema drift\n", "| file | what the detector saw | as expected | check | bronze rows |",
-                  "|---|---|:-:|---:|:-:|"]
+        lines += ["## E7 · Schema drift\n", "Every file goes straight in; a column sent with another type keeps its "
+                  "type and the values that don't fit are rescued (`_rescued_data`).\n",
+                  "| file | what the detector saw | as expected | check | bronze rows and rescues |", "|---|---|:-:|---:|:-:|"]
         for r in pick(rows, "drift", "decision_ok"):
             check = pick(rows, "drift", "check_ms", r["variant"])
             rows_ok = pick(rows, "drift", "bronze_rows_ok", r["variant"])
             lines.append(f"| {r['variant'].replace('_', ' ')} | {r['note']} | {'✓' if r['value'] == '1' else '✗'} | "
                          f"{ms(med(check))} | {'✓' if rows_ok and rows_ok[0]['value'] == '1' else '✗'} |")
-        after = pick(rows, "drift", "after_decisions_rows_ok")
-        kept = pick(rows, "drift", "reference_kept")
-        lines.append(f"\nAfter confirming the convertible file and rejecting the other: bronze rows "
-                     f"{'✓' if after and after[0]['value'] == '1' else '✗'}; a normal file afterwards is not a type change "
-                     f"(reference kept): {'✓' if kept and kept[0]['value'] == '1' else '✗'}.\n")
+        comp, quar = pick(rows, "drift", "compacted_rows_ok"), pick(rows, "drift", "quarantine_rows_ok")
+        lines.append(f"\nCompaction with rescued values: {'✓' if comp and comp[0]['value'] == '1' else '✗'} "
+                     f"({comp[0]['note'] if comp else '–'}). Quarantine: {'✓' if quar and quar[0]['value'] == '1' else '✗'} "
+                     f"({quar[0]['note'] if quar else '–'}).\n")
     lines += ["## Time per scenario\n", "| scenario | s |", "|---|---:|"]
     lines += [f"| {r['scenario']} | {float(r['value']):,.0f} |" for r in rows if r["metric"] == "scenario_s"]
     lines += ["", "## Threats to validity\n",

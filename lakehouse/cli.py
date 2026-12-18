@@ -71,9 +71,13 @@ def watch() -> None:
             typer.echo(f"  drift check failed: {e}")
             return
         for change, column, old, new in changes:
-            typer.echo(f"  DRIFT {f.source}/{f.format}: {change} {column} {old or ''}{' -> ' if old and new else ''}{new or ''}")
-        if drift.needs_confirmation(changes):
-            typer.echo(f"  PENDING {f.path.rsplit('/', 1)[-1]}: out of the views until `lake drift confirm|reject` (admin)")
+            typer.echo(f"  DRIFT {f.source}/{f.format} ({f.zone}): {change} {column} "
+                       f"{old or ''}{' -> ' if old and new else ''}{new or ''}")
+        if any(c[0] == "type" for c in changes):
+            with ops.connect() as pg:
+                for column, ref, total, fit, recovered in drift.type_changes(pg, f.path):
+                    typer.echo(f"  RESCUED {column}: {total - fit} of {total} values kept in _rescued_data "
+                               f"({ref} stays); silver recovers {recovered} of {total}")
 
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
     try:
@@ -82,84 +86,41 @@ def watch() -> None:
         typer.echo("watch stopped")
 
 
-drift_app = typer.Typer(no_args_is_help=True, help="Schema drift: what changed, and type changes waiting for an admin.")
+drift_app = typer.Typer(no_args_is_help=True, help="Schema drift: what changed (and what was rescued); quarantine a file.")
 app.add_typer(drift_app, name="drift")
 
 
 @drift_app.command("list")
 def drift_list(source: str = typer.Option(None, help="Only this source."),
                limit: int = typer.Option(30, help="How many changes, newest first.")) -> None:
-    """Schema changes the watcher noticed: columns added, removed or with a new type, and the file that brought them."""
+    """Schema changes the watcher noticed: columns added, removed or sent with another type (and how many
+    of those values were rescued), with the file that brought them."""
     from lakehouse import ops
 
     with ops.connect() as pg:
         rows = pg.execute(
             "SELECT c.ts, c.source, c.format, r.zone, c.change, c.column_name, c.old_type, c.new_type, c.path, "
-            "       CASE WHEN r.status = 'pending' THEN 'PENDING' ELSE coalesce(c.resolution, '') END "
+            "       c.values_total, c.values_fit, c.values_converted, r.status "
             "FROM ops.schema_changes c JOIN ops.file_registry r USING (path) "
             "WHERE %s::text IS NULL OR c.source = %s ORDER BY c.id DESC LIMIT %s", (source, source, limit)).fetchall()
     if not rows:
         typer.echo("no schema changes")
-    for ts, src, fmt, zone, change, column, old, new, path, state in rows:
+    for ts, src, fmt, zone, change, column, old, new, path, total, fit, recovered, status in rows:
         types = f"{old} -> {new}" if change == "type" else (new or old)
+        note = f"rescued {total - fit}/{total}, silver recovers {recovered}" if change == "type" and total is not None else ""
         typer.echo(f"{ts:%Y-%m-%d %H:%M:%S}  {src}/{fmt:<8} {zone:<8} {change:<8} {column:<14} {types:<22} "
-                   f"{path.rsplit('/', 1)[-1]:<28} {state}")
-
-
-def _preview(total, ok, typ) -> str:
-    if total is None:
-        return ""
-    if ok == total:
-        return f"{ok}/{total} values convert to {typ}"
-    return f"{ok}/{total} values convert to {typ}, {total - ok} would be empty (NULL) in silver"
-
-
-@drift_app.command("pending")
-def drift_pending() -> None:
-    """Files with a type change, out of the views until an admin decides; and how many of their values
-    convert to the accepted type (the rule silver uses)."""
-    from lakehouse import drift, ops
-
-    with ops.connect() as pg:
-        rows = drift.pending(pg)
-        types = dict(((p, c), n) for p, c, n in pg.execute(
-            "SELECT path, column_name, new_type FROM ops.schema_changes WHERE change = 'type'").fetchall())
-    if not rows:
-        typer.echo("nothing pending")
-    for path, column, old, total, ok in rows:
-        typer.echo(f"{path.rsplit('/', 1)[-1]:<28} {column} {old} -> {types.get((path, column))}: {_preview(total, ok, old)}")
-
-
-@drift_app.command("confirm")
-def drift_confirm(
-    file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`."),
-    new_reference: bool = typer.Option(False, "--new-reference",
-                                       help="The source changed for good: its new types become the reference."),
-) -> None:
-    """Let the file in. By default the column keeps its accepted type (silver converts the values), so
-    the next file with the usual types is not a change."""
-    from lakehouse import bronze, drift, ops
-
-    admin_only()
-    with ops.connect() as pg:
-        preview = [r for r in drift.pending(pg) if r[0].endswith("/" + file) or r[0] == file]
-        path = drift.confirm(pg, bronze.duck(), f"s3://{settings.bucket}", file, settings.s3_access_key,
-                             keep_reference=not new_reference)
-    typer.echo(f"confirmed {path}: back in the views")
-    for _, column, old, total, ok in preview:
-        typer.echo(f"  {column}: {_preview(total, ok, old)}"
-                   + ("" if new_reference else f"; {old} stays the reference"))
+                   f"{path.rsplit('/', 1)[-1]:<28} {note}{' QUARANTINED' if status == 'quarantined' else ''}")
 
 
 @drift_app.command("reject")
-def drift_reject(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
-    """Keep the file out for good: quarantined (stays in raw/, never read)."""
+def drift_reject(file: str = typer.Argument(..., help="File name (or full path), e.g. from `lake drift list`.")) -> None:
+    """Quarantine a file that is plain wrong: it stays in raw/ but is never read again."""
     from lakehouse import drift, ops
 
     admin_only()
     with ops.connect() as pg:
         path = drift.reject(pg, file, settings.s3_access_key)
-    typer.echo(f"rejected {path}: quarantined")
+    typer.echo(f"quarantined {path}: kept in raw/, never read")
 
 
 def run_sql(con, sql: str, built: dict) -> dict:
@@ -328,7 +289,7 @@ def run(
     con = None
     while True:
         decisions = policy.decide(monitor.partitions(), monitor.latency(s.compact_window_min), s,
-                                  datetime.now(timezone.utc), monitor.type_drift())
+                                  datetime.now(timezone.utc))
         for d in decisions:
             name = f"{d.source}/{d.zone}/{d.day}"
             if not d.compact:
