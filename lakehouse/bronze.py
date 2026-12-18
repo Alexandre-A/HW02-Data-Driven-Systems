@@ -95,13 +95,15 @@ def optimized_uri(root: str, zone: str, source: str) -> str:
 
 
 def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list[tuple],
-                          storage_options: dict | None = None) -> None:
+                          storage_options: dict | None = None, delta_versions: dict | None = None) -> None:
     """Create bronze_<source> for every source in `files`: (source, zone, format, key under root, status).
 
     A view joins two parts: raw files still 'registered', read in their own format, and the
     Delta table rows of files already 'compacted'. Both come from the same registry snapshot,
     so a file is read from exactly one of the two.
+    `delta_versions` ({(source, zone): version}): the Delta version to read (default: the newest).
     """
+    delta_versions = delta_versions or {}
     raw = defaultdict(list)                                  # source -> [(format, path)]
     compacted = defaultdict(lambda: defaultdict(list))       # source -> zone -> [path]
     for source, zone, fmt, key, status in files:
@@ -119,7 +121,8 @@ def register_bronze_views(con: duckdb.DuckDBPyConnection, root: str, files: list
         for zone, paths in compacted[source].items():
             # the Delta log says which Parquet files make up the current version; DuckDB reads them
             # (arrival_date, the partition column, is in their folder name)
-            uris = DeltaTable(optimized_uri(root, zone, source), storage_options=storage_options).file_uris()
+            uris = DeltaTable(optimized_uri(root, zone, source), version=delta_versions.get((source, zone)),
+                              storage_options=storage_options).file_uris()
             parts.append(f"SELECT * FROM read_parquet({_files(uris)}, hive_partitioning = true, union_by_name = true) "
                          f"WHERE _source_file IN ({', '.join(_lit(p) for p in paths)})")
         con.execute(f"CREATE OR REPLACE VIEW bronze_{source} AS " + " UNION ALL BY NAME ".join(parts))
@@ -135,6 +138,7 @@ def duck() -> duckdb.DuckDBPyConnection:
         [settings.s3_access_key, settings.s3_secret_key, endpoint.netloc, endpoint.scheme == "https"],
     )
     con.execute("SET enable_http_metadata_cache = true")   # don't ask RustFS twice about the same file
+    con.execute(f"SET force_download = {str(settings.s3_whole_files).lower()}")   # one GET per file (config.py)
     prepare(con)
     return con
 
@@ -147,12 +151,17 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
     columns. So a view is only (re)built when its source's files or Delta versions changed since
     `built`, what this connection's views were built from. Returns the updated dict.
 
+    The Delta part reads the version recorded in ops.delta_tables (with the registry it matches), and
+    this connection leases it, so vacuum keeps its files while the view may still read them.
+
     `zones` ("public" and/or tenant ids, default: all) limits the views to files of those zones:
     a tenant's connection can only read its own zone and public, so other zones must stay out.
 
     Only files 'registered' or 'compacted' are read: a 'pending' file (schema change waiting for its
     owner) or a 'quarantined' one would put rows the silver layer can't map into every query.
     """
+    from lakehouse import leases
+
     built = {} if built is None else built
     with ops.connect() as pg:
         files = pg.execute(
@@ -166,12 +175,15 @@ def refresh(con: duckdb.DuckDBPyConnection, sources: list[str] | None = None, bu
             "WHERE (%s::text[] IS NULL OR source = ANY(%s)) AND (%s::text[] IS NULL OR zone = ANY(%s))",
             (sources, sources, zones, zones),
         ).fetchall()
+        # lease the Delta versions these views read, so vacuum keeps their files (leases.py)
+        leases.lease(pg, leases.holder(con), {(s, z): v for s, z, v in versions})
     by_source = defaultdict(list)
     for row in files:
         by_source[row[0]].append(row)
     for source, rows in by_source.items():
         state = (rows, sorted(v for v in versions if v[0] == source))
         if built.get(source) != state:
-            register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options())
+            register_bronze_views(con, f"s3://{settings.bucket}", rows, storage.delta_options(),
+                                  {(s, z): v for s, z, v in versions if s == source})
             built[source] = state
     return built

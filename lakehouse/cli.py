@@ -106,31 +106,49 @@ def drift_list(source: str = typer.Option(None, help="Only this source."),
                    f"{path.rsplit('/', 1)[-1]:<28} {state}")
 
 
+def _preview(total, ok, typ) -> str:
+    if total is None:
+        return ""
+    if ok == total:
+        return f"{ok}/{total} values convert to {typ}"
+    return f"{ok}/{total} values convert to {typ}, {total - ok} would be empty (NULL) in silver"
+
+
 @drift_app.command("pending")
 def drift_pending() -> None:
-    """Files with a type change, out of the views until an admin confirms or rejects them."""
-    from lakehouse import ops
+    """Files with a type change, out of the views until an admin decides; and how many of their values
+    convert to the accepted type (the rule silver uses)."""
+    from lakehouse import drift, ops
 
     with ops.connect() as pg:
-        rows = pg.execute(
-            "SELECT r.path, r.zone, string_agg(c.column_name || ' ' || c.old_type || ' -> ' || c.new_type, ', ') "
-            "FROM ops.file_registry r JOIN ops.schema_changes c USING (path) "
-            "WHERE r.status = 'pending' AND c.change = 'type' GROUP BY r.path, r.zone ORDER BY r.path").fetchall()
+        rows = drift.pending(pg)
+        types = dict(((p, c), n) for p, c, n in pg.execute(
+            "SELECT path, column_name, new_type FROM ops.schema_changes WHERE change = 'type'").fetchall())
     if not rows:
         typer.echo("nothing pending")
-    for path, zone, types in rows:
-        typer.echo(f"{path.rsplit('/', 1)[-1]:<28} {zone:<8} {types}")
+    for path, column, old, total, ok in rows:
+        typer.echo(f"{path.rsplit('/', 1)[-1]:<28} {column} {old} -> {types.get((path, column))}: {_preview(total, ok, old)}")
 
 
 @drift_app.command("confirm")
-def drift_confirm(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
-    """Accept the new types: the file goes back into the views, and its schema is the one to compare with now."""
+def drift_confirm(
+    file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`."),
+    new_reference: bool = typer.Option(False, "--new-reference",
+                                       help="The source changed for good: its new types become the reference."),
+) -> None:
+    """Let the file in. By default the column keeps its accepted type (silver converts the values), so
+    the next file with the usual types is not a change."""
     from lakehouse import bronze, drift, ops
 
     admin_only()
     with ops.connect() as pg:
-        path = drift.confirm(pg, bronze.duck(), f"s3://{settings.bucket}", file, settings.s3_access_key)
+        preview = [r for r in drift.pending(pg) if r[0].endswith("/" + file) or r[0] == file]
+        path = drift.confirm(pg, bronze.duck(), f"s3://{settings.bucket}", file, settings.s3_access_key,
+                             keep_reference=not new_reference)
     typer.echo(f"confirmed {path}: back in the views")
+    for _, column, old, total, ok in preview:
+        typer.echo(f"  {column}: {_preview(total, ok, old)}"
+                   + ("" if new_reference else f"; {old} stays the reference"))
 
 
 @drift_app.command("reject")
@@ -256,7 +274,7 @@ def optimize_partition(source: str, zone: str, day: str) -> None:
         removed, added, version = compaction.optimize(pg, f"s3://{settings.bucket}", source, zone,
                                                       date.fromisoformat(day), storage.delta_options())
     typer.echo(f"{removed} Delta file(s) rewritten into {added} (version {version}); "
-               f"the old ones are deleted by vacuum after {settings.compact_vacuum_hours}h")
+               f"vacuum deletes the old ones once no reader has them leased")
 
 
 @middleware.command()
@@ -297,14 +315,14 @@ def run(
     import time
     from datetime import datetime, timezone
 
-    from lakehouse import bronze, storage
+    from lakehouse import bronze, ops, storage
     from lakehouse.middleware import compact as compaction
     from lakehouse.middleware import monitor, policy
 
     s = settings
     typer.echo(f"policy: queries>={s.compact_min_queries} in {s.compact_window_min}min, p95>={s.compact_min_p95_ms:g}ms, "
                f"files>={s.compact_min_files}, avg<{s.compact_max_avg_kb:g}KB, quiet>={s.compact_quiet_min:g}min; "
-               f"optimize delta files>={s.compact_delta_min_files}, vacuum after {s.compact_vacuum_hours}h; "
+               f"optimize delta files>={s.compact_delta_min_files}, vacuum unleased files; "
                f"every {s.compact_interval_s:g}s")
     root = f"s3://{s.bucket}"
     con = None
@@ -333,7 +351,9 @@ def run(
                 optimize_partition(d.source, d.zone, str(d.day))
         if not dry_run:
             for source, zone in sorted({(p[0], p[1]) for p in delta}):
-                if n := compaction.vacuum(root, source, zone, s.compact_vacuum_hours, storage.delta_options()):
+                with ops.connect() as pg:
+                    n = compaction.vacuum(pg, root, source, zone, s.compact_vacuum_hours, storage.delta_options())
+                if n:
                     typer.echo(f"vacuum   delta {source}/{zone}: {n} old file(s) deleted")
         if once:
             break
@@ -342,6 +362,41 @@ def run(
         except KeyboardInterrupt:
             typer.echo("middleware stopped")
             break
+
+
+bench_app = typer.Typer(no_args_is_help=True, help="Benchmarks E1-E7: numbers for the report (lakehouse/bench.py).")
+app.add_typer(bench_app, name="bench")
+
+
+@bench_app.command("run")
+def bench_run(
+    only: list[str] = typer.Option(None, "--only", help="small_files, formats, raw_vs_delta, consistency, arrival, "
+                                                        "policy, drift (repeat --only for several). Default: all."),
+    quick: bool = typer.Option(False, "--quick", help="Smaller sizes and shorter runs, to check it works (~4 min)."),
+    keep: bool = typer.Option(False, "--keep", help="Leave the benchmark's files and ops rows in place."),
+) -> None:
+    """Run the benchmarks against the running stack (~15 min) and write the report. Results in bench/results/.
+    E5 (arrival) needs the watcher running (./run.sh); the other scenarios don't."""
+    from lakehouse import bench, bench_report
+
+    path = bench.run(only, quick, keep)
+    typer.echo(f"report: {bench_report.report(path)}")
+
+
+@bench_app.command("report")
+def bench_report_cmd(csv_file: str = typer.Argument(None, help="A results CSV (default: the latest).")) -> None:
+    """Charts (bench/results/charts/) and bench/results/RESULTS.md from a run."""
+    from lakehouse import bench_report
+
+    typer.echo(f"report: {bench_report.report(csv_file)}")
+
+
+@bench_app.command("clean")
+def bench_clean() -> None:
+    """Delete what benchmark runs left behind (after a crash or --keep)."""
+    from lakehouse import bench
+
+    typer.echo(f"{bench.clean_all()} benchmark source(s) cleaned")
 
 
 def admin_only() -> None:

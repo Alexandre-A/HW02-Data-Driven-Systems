@@ -47,6 +47,17 @@ CREATE TABLE IF NOT EXISTS ops.delta_tables (
     PRIMARY KEY (source, zone)
 );
 
+-- Readers of a Delta table lease the version they read; vacuum keeps those versions' files
+-- (lakehouse/leases.py). A lease expires if its reader stops renewing it.
+CREATE TABLE IF NOT EXISTS ops.delta_leases (
+    holder      TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    zone        TEXT NOT NULL,
+    version     BIGINT NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (holder, source, zone)
+);
+
 -- Schema drift (lakehouse/drift.py): every schema each source has sent, per file format...
 CREATE TABLE IF NOT EXISTS ops.schemas (
     source      TEXT NOT NULL,
@@ -84,6 +95,10 @@ CREATE TABLE IF NOT EXISTS ops.schema_changes (
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolution  TEXT;   -- confirmed | rejected
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_by TEXT;
 ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+-- For a type change: how many of the file's values convert to the accepted type (values.to_type, the
+-- rule silver converts with). Shown to the admin before deciding.
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS values_total     INT;
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS values_converted INT;
 -- deleting a file from the registry (tests, offboarding) takes its changes with it
 ALTER TABLE ops.schema_changes DROP CONSTRAINT IF EXISTS schema_changes_path_fkey;
 ALTER TABLE ops.schema_changes ADD CONSTRAINT schema_changes_path_fkey

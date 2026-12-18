@@ -1,0 +1,367 @@
+"""`lake bench report`: charts (bench/results/charts/*.png) and bench/results/RESULTS.md from a run's CSV.
+
+Medians with the interquartile range (error bars: 25th to 75th percentile) unless a chart says otherwise.
+"""
+import csv
+import statistics
+from pathlib import Path
+
+RESULTS = Path("bench/results")
+FORMATS = ("jsonl", "csv", "parquet", "pdf", "xlsx")
+VARIANTS = (("s3_range", "S3, range requests"), ("s3_whole", "S3, one GET per file"), ("local", "local disk"))
+
+
+def latest() -> Path:
+    runs = sorted(RESULTS.glob("*.csv"))
+    if not runs:
+        raise FileNotFoundError("no results yet: run `lake bench run` first")
+    return runs[-1]
+
+
+def load(path: Path) -> list[dict]:
+    with open(path) as f:
+        return list(csv.DictReader(f))
+
+
+def pick(rows, scenario, metric, variant=None, step=None) -> list[dict]:
+    return [r for r in rows if r["scenario"] == scenario and r["metric"] == metric
+            and (variant is None or r["variant"] == variant) and (step is None or r["step"] == str(step))]
+
+
+def vals(rows) -> list[float]:
+    return [float(r["value"]) for r in rows]
+
+
+def med(rows) -> float:
+    v = vals(rows)
+    return statistics.median(v) if v else float("nan")
+
+
+def iqr(rows) -> tuple[float, float]:
+    v = sorted(vals(rows))
+    if len(v) < 2:
+        return (v[0], v[0]) if v else (float("nan"), float("nan"))
+    q = statistics.quantiles(v, n=4, method="inclusive")
+    return q[0], q[2]
+
+
+def p95(v: list[float]) -> float:
+    return statistics.quantiles(sorted(v), n=20, method="inclusive")[18] if len(v) >= 2 else (v[0] if v else float("nan"))
+
+
+def missing_file(note: str) -> bool:
+    """An error because a file the query read was deleted (vacuum), as opposed to anything else."""
+    return note.startswith("error[missing]")
+
+
+def queries(n: float) -> str:
+    return f"{n:.0f} {'query' if round(n) == 1 else 'queries'}"
+
+
+def ms(x: float) -> str:
+    if x != x:
+        return "–"
+    return f"{x:,.0f} ms" if x >= 100 else f"{x:.1f} ms" if x >= 1 else f"{x:.2f} ms"
+
+
+def err(rows_by_x: list[list[dict]]) -> tuple[list[float], list[list[float]]]:
+    """Medians and asymmetric error bars (to the quartiles) for matplotlib."""
+    m = [med(r) for r in rows_by_x]
+    q = [iqr(r) for r in rows_by_x]
+    return m, [[mm - lo for mm, (lo, _) in zip(m, q)], [hi - mm for mm, (_, hi) in zip(m, q)]]
+
+
+# ---------- charts ----------
+
+def charts(rows: list[dict], out: Path) -> list[str]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update({"figure.dpi": 130, "axes.spines.top": False, "axes.spines.right": False, "font.size": 9})
+    out.mkdir(parents=True, exist_ok=True)
+    made = []
+
+    def save(fig, name):
+        fig.tight_layout()
+        fig.savefig(out / f"{name}.png")
+        plt.close(fig)
+        made.append(name)
+
+    steps = sorted({int(r["step"]) for r in pick(rows, "small_files", "count_total_ms")})
+    if steps:
+        fig, (a, b) = plt.subplots(1, 2, figsize=(10, 3.8))
+        for metric, label, style in (("count_total_ms", "count(*) total", "-o"), ("count_views_ms", "… of which view build", "--o"),
+                                     ("group_by_total_ms", "group by total", "-s")):
+            m, e = err([pick(rows, "small_files", metric, step=s) for s in steps])
+            a.errorbar(steps, m, yerr=e, fmt=style, capsize=3, label=label)
+        a.set(xscale="log", yscale="log", xlabel="files (the same 30,000 rows in each step)", ylabel="ms (median, IQR)",
+              title="Latency vs number of files")
+        a.grid(alpha=.3, which="both")
+        a.legend()
+        per = [med(pick(rows, "small_files", "count_total_ms", step=s)) / s for s in steps]
+        b.plot(steps, per, "-o")
+        b.set(xscale="log", xlabel="files", ylabel="ms per file", title="Cost per file (count(*))")
+        b.grid(alpha=.3, which="both")
+        fig.suptitle("E1 · Small files: the same data costs more the more files it is split into")
+        save(fig, "e1_small_files")
+
+    fmts = [f for f in FORMATS if pick(rows, "formats", "ms_per_file", f"{f}:local")]
+    if fmts:
+        fig, ax = plt.subplots(figsize=(9, 4))
+        width = .27
+        for k, (variant, label) in enumerate(VARIANTS):
+            m, e = err([pick(rows, "formats", "total_ms", f"{f}:{variant}") for f in fmts])
+            n = [int(pick(rows, "formats", "total_ms", f"{f}:{variant}")[0]["step"]) for f in fmts]
+            ax.bar([i + (k - 1) * width for i in range(len(fmts))], [mm / nn for mm, nn in zip(m, n)], width,
+                   yerr=[[x / nn for x, nn in zip(e[0], n)], [x / nn for x, nn in zip(e[1], n)]], capsize=2, label=label)
+        ax.set(xticks=range(len(fmts)), xticklabels=fmts, yscale="log", ylabel="ms per file (median, IQR)",
+               title="E2 · Reading cost per file, by format and by where the bytes come from")
+        ax.grid(alpha=.3, axis="y", which="both")
+        ax.legend()
+        save(fig, "e2_formats")
+
+    states = [s for s in ("raw", "compacted", "optimized") if pick(rows, "raw_vs_delta", "count_total_ms", s)]
+    if states:
+        fig, ax = plt.subplots(figsize=(7.5, 4))
+        for off, q in ((-.2, "count"), (.2, "group_by")):
+            m, e = err([pick(rows, "raw_vs_delta", f"{q}_total_ms", s) for s in states])
+            bars = ax.bar([i + off for i in range(len(states))], m, .4, yerr=e, capsize=3, label=q.replace("_", " "))
+            ax.bar_label(bars, labels=[ms(x) for x in m], fontsize=7, padding=2)
+        n = pick(rows, "raw_vs_delta", "count_total_ms", "raw")[0]["step"]
+        files = {s: med(pick(rows, "raw_vs_delta", "delta_files", s)) for s in ("compacted", "optimized")}
+        labels = {"raw": f"raw\n{n} files", "compacted": f"Delta, compacted in batches\n{files['compacted']:.0f} files",
+                  "optimized": f"Delta, optimized\n{files['optimized']:.0f} file"}
+        be = pick(rows, "raw_vs_delta", "break_even_queries", "count")
+        ax.set(xticks=range(len(states)), xticklabels=[labels[s] for s in states], ylabel="ms (median, IQR)",
+               title="E3 · Same partition, three layouts" + (f" · compaction pays off after {queries(float(be[0]['value']))}"
+                                                             if be else ""))
+        ax.grid(alpha=.3, axis="y")
+        ax.legend()
+        save(fig, "e3_raw_vs_delta")
+
+    modes = [m for m in ("leases", "no_leases") if pick(rows, "consistency", "query", m)]
+    if modes:
+        fig, axes = plt.subplots(1, len(modes), figsize=(11, 3.8), sharey=True, squeeze=False)
+        for ax, mode in zip(axes[0], modes):
+            q = pick(rows, "consistency", "query", mode)
+            ok = [r for r in q if r["note"] == "ok"]
+            bad = [r for r in q if missing_file(r["note"]) or r["note"].startswith("invalid")]
+            other = [r for r in q if r["note"].startswith("error") and not missing_file(r["note"])]
+            for r in pick(rows, "consistency", "vacuum_deleted", mode):
+                if float(r["value"]) > 0:
+                    ax.axvline(float(r["step"]), color="grey", alpha=.12, lw=1)
+            ax.scatter([float(r["step"]) for r in ok], vals(ok), s=5, alpha=.5, label="valid result")
+            if bad:
+                ax.scatter([float(r["step"]) for r in bad], vals(bad), s=28, marker="x", color="crimson",
+                           label="deleted file / invalid result")
+            if other:
+                ax.scatter([float(r["step"]) for r in other], vals(other), s=20, marker="^", color="orange",
+                           label="other error")
+            ax.set(title=f"{'with' if mode == 'leases' else 'without'} leases: {len(bad)} bad of {len(q)} queries",
+                   xlabel="s (grey: a vacuum deleted files)", yscale="log")
+            ax.grid(alpha=.3)
+            ax.legend(loc="upper right")
+        axes[0][0].set_ylabel("query ms")
+        fig.suptitle("E4 · 4 readers while compact → optimize → vacuum (retention 0) run in a loop")
+        save(fig, "e4_consistency")
+
+    reg = sorted(vals(pick(rows, "arrival", "registered_ms")))
+    if reg:
+        vis = sorted(vals(pick(rows, "arrival", "visible_ms")))
+        fig, ax = plt.subplots(figsize=(7, 3.8))
+        for data, label in ((reg, "upload → registered (webhook → watcher → registry)"),
+                            (vis, "upload → visible in an open session")):
+            if data:
+                ax.plot(data, [(i + 1) / len(data) for i in range(len(data))], label=label)
+        rate = pick(rows, "arrival", "registered_ms")[0]["variant"]
+        ax.set(xlabel="ms", ylabel="fraction of files", title=f"E5 · Arrival latency, {len(reg)} files at {rate} (CDF)")
+        ax.grid(alpha=.3)
+        ax.legend()
+        save(fig, "e5_arrival")
+
+    hot = pick(rows, "policy", "hot_query_ms")
+    if hot:
+        fig, ax = plt.subplots(figsize=(8, 3.8))
+        ax.plot([float(r["step"]) for r in hot], vals(hot), "-o", ms=3, label="hot partition: a query every 2 s")
+        on = pick(rows, "policy", "middleware_on_at_s")
+        if on:
+            ax.axvspan(0, float(on[0]["value"]), color="grey", alpha=.1, label="middleware off")
+        for r in pick(rows, "policy", "compacted"):
+            ax.axvline(float(r["step"]), color="green", ls="--", label=f"compacted {r['variant']}")
+        left = {r["variant"]: int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left")}
+        ax.set(yscale="log", xlabel="s", ylabel="query ms", title="E6 · Policy: the queried partition is compacted, the other is not")
+        ax.text(.99, .04, f"raw files left at the end: hot {left.get('hot', '?')}, cold {left.get('cold', '?')}",
+                transform=ax.transAxes, ha="right", fontsize=8)
+        ax.grid(alpha=.3, which="both")
+        ax.legend()
+        save(fig, "e6_policy")
+    return made
+
+
+# ---------- RESULTS.md ----------
+
+def findings(rows: list[dict]) -> list[str]:
+    """The headline of each scenario, computed from the numbers."""
+    out = []
+    steps = sorted({int(r["step"]) for r in pick(rows, "small_files", "count_total_ms")})
+    if len(steps) >= 2:
+        a, b = (med(pick(rows, "small_files", "count_total_ms", step=s)) for s in (steps[0], steps[-1]))
+        out.append(f"E1: the same 30k rows in {steps[-1]:,} files instead of {steps[0]:,} make count(*) {b / a:.0f}× "
+                   f"slower ({ms(a)} → {ms(b)}), about {b / steps[-1]:.2f} ms per file.")
+    x_range, x_whole = (med(pick(rows, "formats", "ms_per_file", f"xlsx:{v}")) for v in ("s3_range", "s3_whole"))
+    if x_range == x_range and x_whole == x_whole:
+        out.append(f"E2: Excel over S3 costs {ms(x_range)} per file with DuckDB's range requests and {ms(x_whole)} "
+                   f"with one GET per file ({x_range / x_whole:.0f}× faster); hence `S3_WHOLE_FILES=true`.")
+    if pick(rows, "raw_vs_delta", "count_total_ms", "raw"):
+        raw, opt = (med(pick(rows, "raw_vs_delta", "count_total_ms", s)) for s in ("raw", "optimized"))
+        be = pick(rows, "raw_vs_delta", "break_even_queries", "count")
+        out.append(f"E3: compacting and optimizing {pick(rows, 'raw_vs_delta', 'count_total_ms', 'raw')[0]['step']} files "
+                   f"takes count(*) from {ms(raw)} to {ms(opt)} ({raw / opt:.0f}×)"
+                   + (f"; it pays for itself after {queries(float(be[0]['value']))}." if be else "."))
+    if pick(rows, "consistency", "query"):
+        def share(mode):
+            q = pick(rows, "consistency", "query", mode)
+            bad = [r for r in q if missing_file(r["note"]) or r["note"].startswith("invalid")]
+            return f"{len(bad)} of {len(q)} ({100 * len(bad) / max(len(q), 1):.1f}%)"
+        out.append(f"E4: with vacuum at retention 0 under load, queries hitting a deleted file or returning an invalid "
+                   f"result: {share('leases')} with leases, {share('no_leases')} without.")
+    reg = vals(pick(rows, "arrival", "registered_ms"))
+    if reg:
+        out.append(f"E5: a file is registered {ms(statistics.median(reg))} after its upload (p95 {ms(p95(reg))}).")
+    if pick(rows, "policy", "raw_files_left"):
+        left = {r["variant"]: int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left")}
+        hot = vals(pick(rows, "policy", "hot_query_ms"))
+        out.append(f"E6: the policy compacted the queried partition (raw files left {left.get('hot')}) and not the "
+                   f"unqueried one ({left.get('cold')}); hot queries went from {ms(max(hot[:3]))} to {ms(hot[-1])}.")
+    ok = pick(rows, "drift", "decision_ok")
+    if ok:
+        out.append(f"E7: {sum(vals(ok)):.0f}/{len(ok)} drift decisions as expected; bronze showed the right rows after "
+                   f"every file: {'yes' if all(v == 1 for v in vals(pick(rows, 'drift', 'bronze_rows_ok'))) else 'no'}.")
+    return out
+
+
+def markdown(rows: list[dict], made: list[str], source: Path) -> str:
+    m = {r["metric"]: r["value"] for r in rows if r["scenario"] == "machine"}
+    lines = ["# Benchmark results\n",
+             f"Run `{source.name}` · {m.get('cpus')} CPUs, {int(m.get('ram_mb') or 0) // 1024} GB RAM · {m.get('platform')} · "
+             f"Python {m.get('python')}, DuckDB {m.get('duckdb')}, deltalake {m.get('deltalake')} · RustFS at "
+             f"`{m.get('s3_endpoint')}` · whole-file reads: {m.get('s3_whole_files')}.\n",
+             "Every query is timed like `lake query` (view build + query) on a fresh DuckDB connection; "
+             "medians, with the interquartile range in the charts. Every result is checked against the data "
+             "generated (row counts): a wrong result fails the scenario.\n", "## Findings\n"]
+    lines += [f"- {f}" for f in findings(rows)] + [""]
+    for r in (r for r in rows if r["metric"] == "failed"):
+        lines.append(f"> **{r['scenario']} failed:** {r['note']}\n")
+
+    steps = sorted({int(r["step"]) for r in pick(rows, "small_files", "count_total_ms")})
+    if steps:
+        lines += ["## E1 · Small files\n", "The same 30,000 rows (pageviews, JSON Lines); only the number of files changes.\n",
+                  "| files | view SQL | count(*) | … view build | group by | ms per file | upload |",
+                  "|---:|---:|---:|---:|---:|---:|---:|"]
+        for s in steps:
+            c = med(pick(rows, "small_files", "count_total_ms", step=s))
+            lines.append(f"| {s:,} | {med(pick(rows, 'small_files', 'view_sql_chars', step=s)) / 1000:,.0f} k chars | {ms(c)} | "
+                         f"{ms(med(pick(rows, 'small_files', 'count_views_ms', step=s)))} | "
+                         f"{ms(med(pick(rows, 'small_files', 'group_by_total_ms', step=s)))} | {c / s:.2f} | "
+                         f"{med(pick(rows, 'small_files', 'upload_files_per_s', step=s)):,.0f} files/s |")
+        lines.append("")
+    fmts = [f for f in FORMATS if pick(rows, "formats", "ms_per_file", f"{f}:local")]
+    if fmts:
+        lines += ["## E2 · Formats\n", "Per file: view build + a query reading every value. Same files on S3 and on local disk.\n",
+                  "| format | files | S3, range requests | S3, one GET per file | local disk | drift check |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for f in fmts:
+            n = pick(rows, "formats", "ms_per_file", f"{f}:local")[0]["step"]
+            lines.append(f"| {f} | {n} | " + " | ".join(ms(med(pick(rows, "formats", "ms_per_file", f"{f}:{v}"))) for v, _ in VARIANTS)
+                         + f" | {ms(med(pick(rows, 'formats', 'drift_check_ms', f)))} |")
+        lines.append("")
+    if pick(rows, "raw_vs_delta", "count_total_ms", "raw"):
+        n = pick(rows, "raw_vs_delta", "count_total_ms", "raw")[0]["step"]
+        lines += ["## E3 · Raw vs Delta\n", "| layout | files | count(*) | group by |", "|---|---:|---:|---:|"]
+        for s, files in (("raw", n), ("compacted", f"{med(pick(rows, 'raw_vs_delta', 'delta_files', 'compacted')):.0f}"),
+                         ("optimized", f"{med(pick(rows, 'raw_vs_delta', 'delta_files', 'optimized')):.0f}")):
+            lines.append(f"| {s} | {files} | {ms(med(pick(rows, 'raw_vs_delta', 'count_total_ms', s)))} | "
+                         f"{ms(med(pick(rows, 'raw_vs_delta', 'group_by_total_ms', s)))} |")
+        lines.append(f"\nCompaction {ms(sum(vals(pick(rows, 'raw_vs_delta', 'compact_ms'))))} in total "
+                     f"({med(pick(rows, 'raw_vs_delta', 'compact_files_per_s')):,.0f} files/s), optimize "
+                     f"{ms(med(pick(rows, 'raw_vs_delta', 'optimize_ms')))}. Break-even = (compaction + optimize) / "
+                     "(raw − optimized) per query: "
+                     + ", ".join(f"{r['variant'].replace('_', ' ')} {r['value']} queries"
+                                 for r in pick(rows, "raw_vs_delta", "break_even_queries")) + ".\n")
+    modes = [x for x in ("leases", "no_leases") if pick(rows, "consistency", "query", x)]
+    if modes:
+        lines += ["## E4 · Consistency during compaction\n",
+                  "4 readers (views kept like an open `lake shell`), 1 uploader (a 10-row file every 0.5 s), and "
+                  "compact → optimize → vacuum with retention 0 in a loop. A result is valid only if it is a state "
+                  "some commit produced (a multiple of 10, never lower than the reader's previous result).\n",
+                  "| mode | readers | queries | missing-file errors | other errors | invalid | p50 / p95 (valid) | files vacuumed | final count |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---|"]
+        for mode in modes:
+            final = pick(rows, "consistency", "final_count_ok", mode)
+            for kind in ("per_query", "held_2s"):
+                q = [r for r in pick(rows, "consistency", "query", mode) if r["rep"] == kind]
+                good = vals([r for r in q if r["note"] == "ok"])
+                missing = [r for r in q if missing_file(r["note"])]
+                other = [r for r in q if r["note"].startswith("error") and not missing_file(r["note"])]
+                invalid = [r for r in q if r["note"].startswith("invalid")]
+                lines.append(f"| {'with' if mode == 'leases' else 'without'} leases | {kind.replace('_', ' ')} | {len(q)} | "
+                             f"{len(missing)} | {len(other)} | {len(invalid)} | "
+                             f"{ms(statistics.median(good) if good else float('nan'))} / {ms(p95(good))} | "
+                             f"{sum(vals(pick(rows, 'consistency', 'vacuum_deleted', mode))):.0f} | "
+                             f"{'ok' if final and final[0]['value'] == '1' else 'WRONG'} |")
+        examples = [r["note"] for x in modes for r in pick(rows, "consistency", "query", x) if r["note"] != "ok"][:1]
+        lines += ([f"\nExample: `{examples[0]}`\n"] if examples else [""])
+    if pick(rows, "arrival", "skipped"):
+        lines += ["## E5 · Arrival\n", "Skipped: " + pick(rows, "arrival", "skipped")[0]["note"] + "\n"]
+    elif pick(rows, "arrival", "registered_ms"):
+        reg, vis = vals(pick(rows, "arrival", "registered_ms")), vals(pick(rows, "arrival", "visible_ms"))
+        lines += ["## E5 · Arrival\n", f"{len(reg)} files at {pick(rows, 'arrival', 'registered_ms')[0]['variant']} through "
+                  f"the RustFS webhook; missing: {med(pick(rows, 'arrival', 'missing')):.0f}.\n",
+                  "| | p50 | p95 | max |", "|---|---:|---:|---:|",
+                  f"| upload → registered | {ms(statistics.median(reg))} | {ms(p95(reg))} | {ms(max(reg))} |"]
+        if vis:
+            lines.append(f"| upload → visible | {ms(statistics.median(vis))} | {ms(p95(vis))} | {ms(max(vis))} |")
+        lines.append("")
+    if pick(rows, "policy", "hot_query_ms"):
+        lines += ["## E6 · Policy: hot vs cold\n", "| partition | first decision once on | raw files left | count(*) at the end |",
+                  "|---|---|---:|---:|"]
+        for name in ("hot", "cold"):
+            d = pick(rows, "policy", "decision", name)
+            lines.append(f"| {name} | {d[0]['note'] if d else '–'} | {med(pick(rows, 'policy', 'raw_files_left', name)):.0f} | "
+                         f"{ms(med(pick(rows, 'policy', 'final_count_ms', name)))} |")
+        lines.append("\nThresholds (lowered for a short run): "
+                     + ", ".join(f"{r['variant']}={r['value']}" for r in pick(rows, "policy", "threshold")) + ".\n")
+    if pick(rows, "drift", "decision_ok"):
+        lines += ["## E7 · Schema drift\n", "| file | what the detector saw | as expected | check | bronze rows |",
+                  "|---|---|:-:|---:|:-:|"]
+        for r in pick(rows, "drift", "decision_ok"):
+            check = pick(rows, "drift", "check_ms", r["variant"])
+            rows_ok = pick(rows, "drift", "bronze_rows_ok", r["variant"])
+            lines.append(f"| {r['variant'].replace('_', ' ')} | {r['note']} | {'✓' if r['value'] == '1' else '✗'} | "
+                         f"{ms(med(check))} | {'✓' if rows_ok and rows_ok[0]['value'] == '1' else '✗'} |")
+        after = pick(rows, "drift", "after_decisions_rows_ok")
+        kept = pick(rows, "drift", "reference_kept")
+        lines.append(f"\nAfter confirming the convertible file and rejecting the other: bronze rows "
+                     f"{'✓' if after and after[0]['value'] == '1' else '✗'}; a normal file afterwards is not a type change "
+                     f"(reference kept): {'✓' if kept and kept[0]['value'] == '1' else '✗'}.\n")
+    lines += ["## Time per scenario\n", "| scenario | s |", "|---|---:|"]
+    lines += [f"| {r['scenario']} | {float(r['value']):,.0f} |" for r in rows if r["metric"] == "scenario_s"]
+    lines += ["", "## Threats to validity\n",
+              "- One machine: RustFS, Postgres and the client share it, so there is no real network latency; on a "
+              "remote object store, per-request costs (E1, E2) would be larger, which strengthens the case for compaction.",
+              "- Synthetic, tiny files (a few rows each) by design: the cost under test is the number of files.",
+              "- Fresh DuckDB connection per measurement (cold client caches), but RustFS and the OS page cache are warm.",
+              "- Short runs with lowered policy thresholds (E6) and a deliberately aggressive vacuum (retention 0, E4).",
+              "- Medians of 3–5 repetitions; the charts show the spread (interquartile range).", "",
+              "## Charts\n"] + [f"![{c}](charts/{c}.png)\n" for c in made]
+    return "\n".join(lines) + "\n"
+
+
+def report(path: Path | None = None) -> Path:
+    path = Path(path) if path else latest()
+    rows = load(path)
+    made = charts(rows, RESULTS / "charts")
+    target = RESULTS / "RESULTS.md"
+    target.write_text(markdown(rows, made, path))
+    return target

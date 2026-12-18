@@ -7,13 +7,18 @@ brand's change never moves another's), and each difference is recorded in ops.sc
 - added / removed column: accepted on its own. The bronze views read files by column name, so the
   column is NULL where it is missing. The file's schema becomes the new version in ops.schemas.
 - type change: one file would change the column's type for the whole view (a number becomes text),
-  and a Delta table can't take it. So the file is 'pending': out of every view until an admin
-  confirms it (`lake drift confirm`: back to 'registered', its schema accepted) or rejects it
-  (`lake drift reject`: 'quarantined', kept in raw/ but never read).
+  and a Delta table can't take it. So the file is 'pending': out of every view until an admin decides.
+  It is usually a value format problem ("4,530,829" for 4530829), and silver converts values into
+  its fixed types with values.to_type. So the check also counts how many of the file's values that
+  rule converts to the accepted type ("10 / 10 convert"), and the admin decides with that:
+  `lake drift confirm`: back to 'registered'. By default the accepted (reference) type stays: the
+  next file with plain numbers is not a change, and silver converts this one's values.
+  `--new-reference` takes the file's types instead, when the source really changed for good.
+  `lake drift reject`: 'quarantined', kept in raw/ but never read.
 """
 import json
 
-from lakehouse import bronze
+from lakehouse import bronze, values
 
 # columns we add to every file ourselves (bronze.PATH_COLUMNS), not the source's
 OURS = {"arrival_date", "tenant_id", "visibility", "_source_file"}
@@ -31,6 +36,18 @@ def diff(old: list[tuple[str, str]], new: list[tuple[str, str]]) -> list[tuple[s
     return ([("added", c, None, t) for c, t in new if c not in before]
             + [("removed", c, t, None) for c, t in old if c not in after]
             + [("type", c, before[c], t) for c, t in new if c in before and before[c] != t])
+
+
+def _ident(name: str) -> str:
+    """A SQL identifier. Column names come from uploaded files."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def convertible(con, fmt: str, path: str, column: str, typ: str) -> tuple[int, int]:
+    """(values, values that convert to `typ`) of one column of one file, with values.to_type."""
+    col = _ident(column)
+    return con.execute(f"SELECT count({col}), count({values.to_type(col, typ)}) "
+                       f"FROM ({bronze.read_files_sql([(fmt, path)])})").fetchone()
 
 
 def needs_confirmation(changes: list[tuple]) -> bool:
@@ -59,11 +76,15 @@ def check(pg, con, root: str, f) -> list[tuple]:
     columns = file_schema(con, f.format, f"{root}/{f.path}")
     last = _last_schema(pg, f.zone, f.source, f.format)
     changes = diff([tuple(c) for c in last[1]], columns) if last else []
+    preview = {column: convertible(con, f.format, f"{root}/{f.path}", column, old)
+               for change, column, old, _ in changes if change == "type"}
     if last is None or changes:
         with pg.transaction():
             for change, column, old, new in changes:
-                pg.execute("INSERT INTO ops.schema_changes (path, source, format, change, column_name, old_type, new_type) "
-                           "VALUES (%s, %s, %s, %s, %s, %s, %s)", (f.path, f.source, f.format, change, column, old, new))
+                total, ok = preview.get(column, (None, None)) if change == "type" else (None, None)
+                pg.execute("INSERT INTO ops.schema_changes (path, source, format, change, column_name, old_type, new_type, "
+                           "values_total, values_converted) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                           (f.path, f.source, f.format, change, column, old, new, total, ok))
             if needs_confirmation(changes):
                 pg.execute("UPDATE ops.file_registry SET status = 'pending' WHERE path = %s", (f.path,))
             else:
@@ -80,10 +101,22 @@ def find_pending(pg, name: str) -> tuple[str, str, str, str]:
     return rows[0]
 
 
-def confirm(pg, con, root: str, name: str, by: str) -> str:
-    """Accept a pending file's schema: it is read again, and becomes the schema to compare with."""
+def pending(pg) -> list[tuple]:
+    """(path, column, accepted type, values, values that convert) of each type change waiting for a decision."""
+    return pg.execute(
+        "SELECT c.path, c.column_name, c.old_type, c.values_total, c.values_converted "
+        "FROM ops.schema_changes c JOIN ops.file_registry r USING (path) "
+        "WHERE r.status = 'pending' AND c.change = 'type' ORDER BY c.path, c.column_name").fetchall()
+
+
+def confirm(pg, con, root: str, name: str, by: str, keep_reference: bool = True) -> str:
+    """Let a pending file in. Its added and removed columns are accepted. A column whose type changed
+    keeps its accepted type (`keep_reference`, the default: silver converts the values), or takes the
+    file's type (`keep_reference=False`: the source changed for good)."""
     path, zone, source, fmt = find_pending(pg, name)
-    columns = file_schema(con, fmt, f"{root}/{path}")
+    kept = dict(pg.execute("SELECT column_name, old_type FROM ops.schema_changes WHERE path = %s AND change = 'type'",
+                           (path,)).fetchall()) if keep_reference else {}
+    columns = [(c, kept.get(c, t)) for c, t in file_schema(con, fmt, f"{root}/{path}")]
     with pg.transaction():
         _accept(pg, zone, source, fmt, columns, path)
         pg.execute("UPDATE ops.file_registry SET status = 'registered' WHERE path = %s", (path,))

@@ -31,9 +31,14 @@ def timed(fn):
     return result, (time.perf_counter() - start) * 1000
 
 
-def partitions() -> list[tuple]:
+# benchmark sources (lake bench) are left to the benchmark's own middleware loop
+NOT_BENCH = r"(%s::text[] IS NOT NULL AND source = ANY(%s) OR %s::text[] IS NULL AND source NOT LIKE 'bench\_%%')"
+
+
+def partitions(sources: list[str] | None = None) -> list[tuple]:
     """(source, zone, arrival_date, raw files, raw bytes, avg raw bytes, compacted files, last raw arrival)
-    per partition. Raw files are those still read in their original format (status 'registered')."""
+    per partition. Raw files are those still read in their original format (status 'registered').
+    `sources`: only these (default: every source but the benchmarks')."""
     with ops.connect() as con:
         return con.execute("""
             SELECT source, zone, arrival_date,
@@ -43,9 +48,10 @@ def partitions() -> list[tuple]:
                    count(*) FILTER (WHERE status = 'compacted'),
                    max(registered_at) FILTER (WHERE status = 'registered')
             FROM ops.file_registry
+            WHERE """ + NOT_BENCH + """
             GROUP BY source, zone, arrival_date
             ORDER BY source, zone, arrival_date
-        """).fetchall()
+        """, (sources, sources, sources)).fetchall()
 
 
 def latency(minutes: int) -> dict[str, tuple]:
@@ -60,8 +66,9 @@ def latency(minutes: int) -> dict[str, tuple]:
     return {s: (n, p95) for s, n, p95 in rows}
 
 
-def delta_partitions(root: str, storage_options: dict | None = None) -> list[tuple]:
-    """(source, zone, arrival_date, files, bytes) of the live files of every Delta table, per partition."""
+def delta_partitions(root: str, storage_options: dict | None = None, sources: list[str] | None = None) -> list[tuple]:
+    """(source, zone, arrival_date, files, bytes) of the live files of every Delta table, per partition.
+    `sources`: only these (default: every source but the benchmarks')."""
     import pyarrow as pa
     from deltalake import DeltaTable
 
@@ -69,7 +76,7 @@ def delta_partitions(root: str, storage_options: dict | None = None) -> list[tup
 
     with ops.connect() as con:
         tables = con.execute("SELECT DISTINCT source, zone FROM ops.file_registry WHERE status = 'compacted' "
-                             "ORDER BY source, zone").fetchall()
+                             "AND " + NOT_BENCH + " ORDER BY source, zone", (sources, sources, sources)).fetchall()
     out = []
     for source, zone in tables:
         actions = pa.table(DeltaTable(bronze.optimized_uri(root, zone, source), storage_options=storage_options)
@@ -82,7 +89,7 @@ def delta_partitions(root: str, storage_options: dict | None = None) -> list[tup
     return out
 
 
-def type_drift() -> set[tuple]:
+def type_drift(sources: list[str] | None = None) -> set[tuple]:
     """(source, zone, arrival_date) of partitions with a raw file that changed a column's type."""
     with ops.connect() as con:
         return set(con.execute("""

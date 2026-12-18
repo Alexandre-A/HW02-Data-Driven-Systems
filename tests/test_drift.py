@@ -131,10 +131,11 @@ def test_type_change_waits_for_confirm_and_reject(registry, tmp_path):
 
         drift.reject(pg, "typed2.csv", "test")
         assert status(typed2.path) == "quarantined"
-        drift.confirm(pg, con, root, "typed.csv", "test")
+        drift.confirm(pg, con, root, "typed.csv", "test")                 # keep_reference: Impressions stays BIGINT
         assert status(typed.path) == "registered"
-        again = registry("again", "type")
-        assert drift.check(pg, con, root, again) == []                    # the confirmed schema is the reference now
+        normal = registry("normal")
+        assert drift.check(pg, con, root, normal) == []                   # numbers again: no alarm
+        assert status(normal.path) == "registered"
 
 
 def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
@@ -157,3 +158,52 @@ def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
         assert status(typed.path) == "pending"
         drift.confirm(pg, con, root, "adidas_typed.csv", "test")
         assert drift.check(pg, con, root, registry("nike_plain")) == []         # adidas's confirm left nike alone
+
+
+def test_confirm_with_a_new_reference_takes_the_files_types(registry, tmp_path):
+    import psycopg
+
+    from lakehouse import drift
+    from lakehouse.config import settings
+
+    con = duckdb.connect()
+    prepare(con)
+    root = str(tmp_path)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
+        drift.check(pg, con, root, registry("base"))
+        drift.check(pg, con, root, registry("typed", "type"))
+        drift.confirm(pg, con, root, "typed.csv", "test", keep_reference=False)   # the source really changed
+        assert drift.check(pg, con, root, registry("text", "type")) == []        # text is the reference now
+
+
+def test_pending_shows_how_many_values_convert(registry, tmp_path):
+    """The preview counts with values.to_type, the rule silver converts with."""
+    import psycopg
+
+    from lakehouse import drift
+    from lakehouse.config import settings
+
+    con = duckdb.connect()
+    prepare(con)
+    root = str(tmp_path)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
+        drift.check(pg, con, root, registry("base"))
+        typed = registry("typed", "type")                                  # "12,345,678": all convert
+        drift.check(pg, con, root, typed)
+        junk = registry("junk", "type")                                    # 1 "N/A" and 2 plain numbers
+        import csv
+        import io
+
+        path = tmp_path / junk.path
+        rows = list(csv.DictReader(io.StringIO((tmp_path / registry("plain").path).read_text())))
+        for row, value in zip(rows, ["N/A", "12", "13"]):
+            row["Impressions"] = value
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+        path.write_text(buf.getvalue())
+        drift.check(pg, con, root, junk)
+        preview = {p: (col, old, total, ok) for p, col, old, total, ok in drift.pending(pg)}
+    assert preview[typed.path] == ("Impressions", "BIGINT", 3, 3)
+    assert preview[junk.path][2:] == (3, 2)
