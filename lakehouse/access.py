@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 import duckdb
 from psycopg.conninfo import conninfo_to_dict
 
-from lakehouse import bronze, crm, ops, silver
+from lakehouse import bronze, crm, gold, ops, silver
 from lakehouse.config import settings
 from lakehouse.middleware import monitor
 from lakehouse.tenants import NAME
@@ -88,6 +88,7 @@ def logged_sources(sql: str) -> list[str]:
         names = duckdb.connect().get_table_names(sql)
     except duckdb.Error:     # unparseable, or not bindable without the tables: fall back to the names it mentions
         names = re.findall(r"\b((?:bronze|silver|dim|gold)_\w+)", sql, re.IGNORECASE)
+    names = [n for name in names for n in (gold.silver_reads(name.lower()) if name.lower() in gold.READS else [name])]
     return sorted(silver.bronze_sources(names))
 
 
@@ -107,7 +108,7 @@ class Session:
     built: dict = field(default_factory=dict)
 
     def _refresh(self, sources: list[str] | None) -> None:
-        """Rebuild the bronze views whose files changed, and silver on top if any did."""
+        """Rebuild the bronze views whose files changed, and silver and gold on top if any did."""
         if sources is None:
             with ops.connect() as pg:
                 sources = [r[0] for r in pg.execute("SELECT DISTINCT source FROM ops.file_registry")]
@@ -116,6 +117,7 @@ class Session:
             self.built = bronze.refresh(self.con, sources, self.built, zones=zones_for(self.user))
         if self.built != before or not before:
             silver.register_silver_views(self.con)
+            gold.register_gold_views(self.con)
 
     def run(self, sql: str) -> Result:
         """Run one query as this user. Refused or failed queries are logged too, then raised."""

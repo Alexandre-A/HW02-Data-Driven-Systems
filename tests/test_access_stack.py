@@ -128,3 +128,12 @@ def test_no_password_is_readable_from_the_session(nike):
     """The CRM login goes through a DuckDB secret, which the catalog shows redacted."""
     text = str(nike.run("SELECT * FROM duckdb_databases()").rows) + str(nike.run("SELECT * FROM duckdb_secrets()").rows)
     assert crm.dsn("nike").split("password=")[1] not in text
+
+
+def test_tenant_gold_overview_joins_its_own_sources_only(nike):
+    res = nike.run("SELECT DISTINCT tenant_id FROM gold_overview")
+    assert {r[0] for r in res.rows} == {"nike"}
+    budget = nike.run("SELECT count(*) FROM gold_overview WHERE budget_eur IS NOT NULL").rows[0][0]
+    assert budget > 0                                       # CRM rows (Postgres) reach gold
+    tokens = nike.run("SELECT DISTINCT unnest(_sources) AS s FROM gold_overview").rows
+    assert not any("adidas" in t[0] for t in tokens)
