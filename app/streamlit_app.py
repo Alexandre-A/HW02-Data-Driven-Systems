@@ -10,7 +10,7 @@ import duckdb
 import pandas as pd
 import streamlit as st
 
-from lakehouse import activity, catalog, dashboard, login, upload
+from lakehouse import activity, catalog, dashboard, login, schema_review, upload
 from lakehouse.access import QueryRefused
 
 st.set_page_config(page_title="Lakehouse", layout="wide")
@@ -222,9 +222,43 @@ def activity_page(session) -> None:
                  hide_index=True, use_container_width=True)
 
 
+def schema_page(session) -> None:
+    st.header("Schema changes")
+    st.caption("Drift is checked when a file arrives, per zone: each tenant (and public) keeps its own "
+               "reference schema. Added or removed columns are accepted on their own; a column that "
+               "changes type holds the file out of every view until you decide.")
+    user = session.user
+    st.subheader("Pending")
+    waiting = schema_review.pending(user)
+    if not waiting:
+        st.success("Nothing waits for a decision.")
+    for p in waiting:
+        name = p["path"].rsplit("/", 1)[-1]
+        with st.container(border=True):
+            st.markdown(f"**{name}** · {p['source']} / {p['format']} · zone **{p['zone']}** "
+                        f"(reaches {p['reaches']}) · arrived {p['registered_at']:%Y-%m-%d %H:%M}")
+            st.markdown("  \n".join(f"`{c}`: {old} → **{new}**" for c, old, new in p["changes"]))
+            st.caption("Views it would change: " + " → ".join(p["affected"]))
+            left, right, _ = st.columns([1, 1, 10], gap="small")
+            if left.button("Confirm", key=f"confirm-{p['path']}", type="primary"):
+                schema_review.confirm(user, p["path"])
+                st.toast(f"{name}: confirmed, its schema is now the reference for {p['zone']}")
+                st.rerun()
+            if right.button("Reject", key=f"reject-{p['path']}"):
+                schema_review.reject(user, p["path"])
+                st.toast(f"{name}: rejected, kept in raw/ but never read")
+                st.rerun()
+    st.subheader("History")
+    rows = schema_review.history(user)
+    if rows:
+        st.dataframe(pd.DataFrame(rows).drop(columns=["path"]), hide_index=True, use_container_width=True)
+    else:
+        st.caption("No schema change seen yet.")
+
+
 PAGES = {"Query": query_page, "Dashboard": dashboard_page, "Catalog": catalog_page, "Upload": upload_page,
-         "Activity": activity_page}
-ADMIN_PAGES = {"Activity"}
+         "Activity": activity_page, "Schema changes": schema_page}
+ADMIN_PAGES = {"Activity", "Schema changes"}
 
 
 def main() -> None:

@@ -7,9 +7,9 @@ from lakehouse import ops
 from lakehouse.access import User
 
 
-def _admin_only(user: User) -> None:
+def admin_only(user: User) -> None:
     if user.tenant is not None or user.role != "admin":
-        raise PermissionError("the activity log is for the admin")
+        raise PermissionError("only the admin can do this")
 
 
 def _rows(sql: str, params: tuple) -> list[dict]:
@@ -21,7 +21,7 @@ def _rows(sql: str, params: tuple) -> list[dict]:
 
 def recent(user: User, limit: int = 100, only_refused: bool = False) -> list[dict]:
     """The latest queries, newest first."""
-    _admin_only(user)
+    admin_only(user)
     return _rows("""
         SELECT ts, username, coalesce(tenant, CASE WHEN username IS NULL THEN 'cli' ELSE 'admin' END) AS tenant,
                ok, rows, round(duration_ms::numeric, 1) AS ms, sources, sql
@@ -31,7 +31,7 @@ def recent(user: User, limit: int = 100, only_refused: bool = False) -> list[dic
 
 def summary(user: User, hours: int = 24) -> list[dict]:
     """Per tenant over the last `hours`: queries, refused, p95 latency."""
-    _admin_only(user)
+    admin_only(user)
     return _rows("""
         SELECT coalesce(tenant, CASE WHEN username IS NULL THEN 'cli' ELSE 'admin' END) AS tenant,
                count(*) AS queries, count(*) FILTER (WHERE NOT ok) AS refused,
