@@ -68,7 +68,7 @@ def watch() -> None:
             with lock, ops.connect() as pg:
                 changes = drift.check(pg, con, f"s3://{settings.bucket}", f)
         except Exception as e:      # a file we can't read must not stop the watcher
-            typer.echo(f"  drift check failed: {e}")
+            typer.echo(f"  drift check failed: {' '.join(str(e).split())[:200]}")
             return
         for change, column, old, new in changes:
             typer.echo(f"  DRIFT {f.source}/{f.format} ({f.zone}): {change} {column} "

@@ -18,8 +18,8 @@ uv sync
 ./run.sh
 ```
 
-Starts RustFS and Postgres, prepares them (`lake up`), then runs the watcher and the middleware
-in this one terminal, each line prefixed `[watch]` or `[middleware]`. **Ctrl+C stops everything**,
+Starts RustFS and Postgres, prepares them (`lake up`), then runs the watcher, the middleware and the
+web app in this one terminal, each line prefixed `[watch]`, `[middleware]` or `[app]`. **Ctrl+C stops everything**,
 containers included; the data stays in their volumes.
 
 Use a second terminal for the rest:
@@ -29,8 +29,11 @@ uv run lake datagen news --files 200 --rows 5    # drop files
 uv run lake shell                                # query them
 ```
 
+The web app is at http://localhost:8501 (`APP_PORT`): sign in with a name and a storage key (the RustFS
+root account for the admin, or a tenant's key).
+
 Without `run.sh`, run each piece yourself: `docker compose up -d`, `uv run lake up`,
-`uv run lake watch`, `uv run lake middleware run`.
+`uv run lake watch`, `uv run lake middleware run`, `uv run streamlit run app/streamlit_app.py`.
 
 ## Commands
 

@@ -92,6 +92,13 @@ def keys_from_event(body: dict) -> list[tuple[str, int, str]]:
     return out
 
 
+def from_event(con, body: dict, exists=storage.exists) -> list[RawFile]:
+    """Register the files of one webhook event that are still there. RustFS reports a creation with a
+    delay, so a file created and deleted at once (a test, a mistake) may be gone already: registering it
+    would leave the registry pointing at nothing, and every view of its source would fail."""
+    return [f for key, size, etag in keys_from_event(body) if exists(key) and (f := register(con, key, size, etag))]
+
+
 def serve(port: int, on_new) -> None:
     """Catch up with one scan, then register files as RustFS reports them on POST /webhook."""
     for f in scan_once():
@@ -102,7 +109,7 @@ def serve(port: int, on_new) -> None:
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             with ops.connect() as con:
-                new = [f for key, size, etag in keys_from_event(body) if (f := register(con, key, size, etag))]
+                new = from_event(con, body)
             for f in new:              # after the commit: on_new may look the files up in the registry
                 on_new(f)
             self.send_response(200)

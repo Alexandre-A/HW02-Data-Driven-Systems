@@ -213,3 +213,17 @@ def test_silver_recovers_numbers_bronze_rescued(bronze_lake):
     silver.register_silver_views(con)
     got = dict(con.execute("SELECT strftime(month, '%Y-%m'), impressions FROM silver_kpis").fetchall())
     assert got == {"2026-11": 1000, "2026-12": 4530829, "2026-10": None}
+
+
+def test_silver_recovers_rescued_values_of_a_renamed_column_in_its_zone_only(bronze_lake):
+    """Adidas renamed Impressions to Imps (accepted), and a later file sends Imps as text: bronze rescues
+    it under "Imps", and silver must read it back there too, for Adidas's rows only."""
+    base = {"Athlete": "Inês Valadares", "Engagements": 10, "Campaign": "Adidas Rise 2026"}
+    bronze_lake.add("kpis", [{**base, "Month": "2026-11", "Imps": 1000}], "csv", tenant="adidas")
+    drifted = bronze_lake.add("kpis", [{**base, "Month": "2026-12", "Imps": "4,530,829"}], "csv", tenant="adidas")
+    other = bronze_lake.add("kpis", [{**base, "Athlete": "R. Silva", "Campaign": "Nike Run 2026", "Month": "2026-12",
+                                      "Imps": "7,000"}], "csv", tenant="nike")
+    con = bronze_lake.bronze(rescue={drifted: {"Imps": "BIGINT"}, other: {"Imps": "BIGINT"}})
+    silver.register_silver_views(con, mappings=[("adidas", "kpis", "Imps", "Impressions")])
+    got = dict(con.execute("SELECT tenant_id || ' ' || strftime(month, '%Y-%m'), impressions FROM silver_kpis").fetchall())
+    assert got == {"adidas 2026-11": 1000, "adidas 2026-12": 4530829, "nike 2026-12": None}   # nike never renamed

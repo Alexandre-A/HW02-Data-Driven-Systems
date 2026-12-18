@@ -104,14 +104,21 @@ def _pick(cols: dict, names: list[str], cast: str | None = None) -> str:
     Converting uses values.to_type, the one rule shared with the drift check: numbers sent as text with
     thousands separators ("4,530,829") become numbers. And when bronze rescued a value that didn't fit the
     column's type (`_rescued_data`, see bronze.rescued_sql), it is read back from there with the same rule."""
+    def rescued(column: str) -> str:
+        return f"(_rescued_data->>'{column.replace(chr(39), chr(39) * 2)}')"
+
     present = [_quote(cols[n][0]) for n in names if n in cols]
+    renamed = []                                    # (zone condition, actual column) of accepted renames
     renames = _RENAMES.get()
     for new, zone in [r for n in names for r in renames.get(n, [])]:
         if new.lower() in cols:
             z = zone.replace("'", "''")
-            present.append(f"(CASE WHEN coalesce(tenant_id, 'public') = '{z}' THEN {_quote(cols[new.lower()][0])} END)")
+            renamed.append((f"coalesce(tenant_id, 'public') = '{z}'", cols[new.lower()][0]))
+    present += [f"(CASE WHEN {when} THEN {_quote(column)} END)" for when, column in renamed]
     if cast and present and "_rescued_data" in cols:
-        present += [f"(_rescued_data->>'{cols[n][0].replace(chr(39), chr(39) * 2)}')" for n in names if n in cols]
+        # values bronze rescued, under the name the file used: a canonical name, or a renamed one (its zone only)
+        present += [rescued(cols[n][0]) for n in names if n in cols]
+        present += [f"(CASE WHEN {when} THEN {rescued(column)} END)" for when, column in renamed]
     if not present:
         return "NULL"
     if cast:

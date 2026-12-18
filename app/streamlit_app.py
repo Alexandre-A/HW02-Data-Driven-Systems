@@ -105,8 +105,9 @@ def catalog_page(session) -> None:
         if files:
             st.dataframe(pd.DataFrame(files), hide_index=True, use_container_width=True)
     with t_lineage:
-        st.caption("Each table and what it is computed from, down to the files and the CRM.")
-        st.graphviz_chart(catalog.dot(catalog.lineage({t["name"] for t in tables})))
+        st.caption("Each table and what it is computed from, down to the files and the CRM, read from the SQL "
+                   "of the views in your session: a new source or view shows up on its own.")
+        st.graphviz_chart(catalog.dot(catalog.lineage(session.con), catalog.file_labels(session.con)))
 
 
 def upload_page(session) -> None:
