@@ -11,8 +11,10 @@ load_dotenv()
 class Settings:
     s3_endpoint: str = os.getenv("S3_ENDPOINT", "http://localhost:9000")
     # The CLI's identity: LAKE_* if set (e.g. a tenant's key), else the RustFS root account (admin).
+    # Both come from the same pair, never one from each.
     s3_access_key: str = os.getenv("LAKE_ACCESS_KEY") or os.getenv("RUSTFS_ROOT_USER", "")
-    s3_secret_key: str = os.getenv("LAKE_SECRET_KEY") or os.getenv("RUSTFS_ROOT_PASSWORD", "")
+    s3_secret_key: str = (os.getenv("LAKE_SECRET_KEY", "") if os.getenv("LAKE_ACCESS_KEY")
+                          else os.getenv("RUSTFS_ROOT_PASSWORD", ""))
     bucket: str = os.getenv("LAKE_BUCKET", "lake")
     webhook_port: int = int(os.getenv("WEBHOOK_PORT", "3020"))
     # Compaction policy (`lake middleware run`): a partition is compacted when its source is

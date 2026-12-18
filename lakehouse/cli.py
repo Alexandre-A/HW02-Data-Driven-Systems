@@ -30,6 +30,7 @@ def datagen(
     rows: int = typer.Option(20, help="Rows per file."),
     tenant: str = typer.Option(None, help="Tenant for private sources (default: every tenant)."),
     seed: int = typer.Option(None, help="Random seed, for repeatable data."),
+    drift: str = typer.Option(None, help="Change the schema: add (a column), drop (the last column), type (a number as text)."),
 ) -> None:
     """Drop synthetic files of a source, in any format, into raw/."""
     import random
@@ -46,20 +47,101 @@ def datagen(
         for _ in range(files):
             now = generate.now_utc()
             key = generate.raw_key(source, now, fmt, rng, t)
-            storage.put_bytes(key, generate.make_file(source, fmt, rng, rows, now, t))
+            storage.put_bytes(key, generate.make_file(source, fmt, rng, rows, now, t, drift))
             typer.echo(key)
 
 
 @app.command()
 def watch() -> None:
-    """Register new files that land in raw/ (no conversion), as RustFS reports them."""
+    """Register new files that land in raw/ (no conversion), as RustFS reports them, and check their schema."""
     from lakehouse.arrival import watcher
+
+    import threading
+
+    from lakehouse import bronze, drift, ops
+
+    con, lock = bronze.duck(), threading.Lock()     # events arrive on several threads; DuckDB is used by one at a time
+
+    def on_new(f) -> None:
+        typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}")
+        try:
+            with lock, ops.connect() as pg:
+                changes = drift.check(pg, con, f"s3://{settings.bucket}", f)
+        except Exception as e:      # a file we can't read must not stop the watcher
+            typer.echo(f"  drift check failed: {e}")
+            return
+        for change, column, old, new in changes:
+            typer.echo(f"  DRIFT {f.source}/{f.format}: {change} {column} {old or ''}{' -> ' if old and new else ''}{new or ''}")
+        if drift.needs_confirmation(changes):
+            typer.echo(f"  PENDING {f.path.rsplit('/', 1)[-1]}: out of the views until `lake drift confirm|reject` (admin)")
 
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
     try:
-        watcher.serve(settings.webhook_port, lambda f: typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}"))
+        watcher.serve(settings.webhook_port, on_new)
     except KeyboardInterrupt:
         typer.echo("watch stopped")
+
+
+drift_app = typer.Typer(no_args_is_help=True, help="Schema drift: what changed, and type changes waiting for an admin.")
+app.add_typer(drift_app, name="drift")
+
+
+@drift_app.command("list")
+def drift_list(source: str = typer.Option(None, help="Only this source."),
+               limit: int = typer.Option(30, help="How many changes, newest first.")) -> None:
+    """Schema changes the watcher noticed: columns added, removed or with a new type, and the file that brought them."""
+    from lakehouse import ops
+
+    with ops.connect() as pg:
+        rows = pg.execute(
+            "SELECT c.ts, c.source, c.format, r.zone, c.change, c.column_name, c.old_type, c.new_type, c.path, "
+            "       CASE WHEN r.status = 'pending' THEN 'PENDING' ELSE coalesce(c.resolution, '') END "
+            "FROM ops.schema_changes c JOIN ops.file_registry r USING (path) "
+            "WHERE %s::text IS NULL OR c.source = %s ORDER BY c.id DESC LIMIT %s", (source, source, limit)).fetchall()
+    if not rows:
+        typer.echo("no schema changes")
+    for ts, src, fmt, zone, change, column, old, new, path, state in rows:
+        types = f"{old} -> {new}" if change == "type" else (new or old)
+        typer.echo(f"{ts:%Y-%m-%d %H:%M:%S}  {src}/{fmt:<8} {zone:<8} {change:<8} {column:<14} {types:<22} "
+                   f"{path.rsplit('/', 1)[-1]:<28} {state}")
+
+
+@drift_app.command("pending")
+def drift_pending() -> None:
+    """Files with a type change, out of the views until an admin confirms or rejects them."""
+    from lakehouse import ops
+
+    with ops.connect() as pg:
+        rows = pg.execute(
+            "SELECT r.path, r.zone, string_agg(c.column_name || ' ' || c.old_type || ' -> ' || c.new_type, ', ') "
+            "FROM ops.file_registry r JOIN ops.schema_changes c USING (path) "
+            "WHERE r.status = 'pending' AND c.change = 'type' GROUP BY r.path, r.zone ORDER BY r.path").fetchall()
+    if not rows:
+        typer.echo("nothing pending")
+    for path, zone, types in rows:
+        typer.echo(f"{path.rsplit('/', 1)[-1]:<28} {zone:<8} {types}")
+
+
+@drift_app.command("confirm")
+def drift_confirm(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
+    """Accept the new types: the file goes back into the views, and its schema is the one to compare with now."""
+    from lakehouse import bronze, drift, ops
+
+    admin_only()
+    with ops.connect() as pg:
+        path = drift.confirm(pg, bronze.duck(), f"s3://{settings.bucket}", file, settings.s3_access_key)
+    typer.echo(f"confirmed {path}: back in the views")
+
+
+@drift_app.command("reject")
+def drift_reject(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
+    """Keep the file out for good: quarantined (stays in raw/, never read)."""
+    from lakehouse import drift, ops
+
+    admin_only()
+    with ops.connect() as pg:
+        path = drift.reject(pg, file, settings.s3_access_key)
+    typer.echo(f"rejected {path}: quarantined")
 
 
 def run_sql(con, sql: str, built: dict) -> dict:
@@ -228,7 +310,7 @@ def run(
     con = None
     while True:
         decisions = policy.decide(monitor.partitions(), monitor.latency(s.compact_window_min), s,
-                                  datetime.now(timezone.utc))
+                                  datetime.now(timezone.utc), monitor.type_drift())
         for d in decisions:
             name = f"{d.source}/{d.zone}/{d.day}"
             if not d.compact:

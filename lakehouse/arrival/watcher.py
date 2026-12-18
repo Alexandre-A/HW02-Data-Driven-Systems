@@ -102,10 +102,9 @@ def serve(port: int, on_new) -> None:
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             with ops.connect() as con:
-                for key, size, etag in keys_from_event(body):
-                    f = register(con, key, size, etag)
-                    if f:
-                        on_new(f)
+                new = [f for key, size, etag in keys_from_event(body) if (f := register(con, key, size, etag))]
+            for f in new:              # after the commit: on_new may look the files up in the registry
+                on_new(f)
             self.send_response(200)
             self.end_headers()
 

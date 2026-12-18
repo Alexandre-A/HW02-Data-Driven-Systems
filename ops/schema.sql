@@ -47,5 +47,38 @@ CREATE TABLE IF NOT EXISTS ops.delta_tables (
     PRIMARY KEY (source, zone)
 );
 
+-- Schema drift (lakehouse/drift.py): every schema each source has sent, per file format...
+CREATE TABLE IF NOT EXISTS ops.schemas (
+    source      TEXT NOT NULL,
+    format      TEXT NOT NULL,
+    version     INT NOT NULL,
+    columns     JSONB NOT NULL,          -- [[name, type], ...] as DuckDB reads them
+    first_file  TEXT NOT NULL,
+    seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source, format, version)
+);
+
+-- ... and each change, with the file that brought it.
+CREATE TABLE IF NOT EXISTS ops.schema_changes (
+    id           BIGSERIAL PRIMARY KEY,
+    ts           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    path         TEXT NOT NULL REFERENCES ops.file_registry (path),
+    source       TEXT NOT NULL,
+    format       TEXT NOT NULL,
+    change       TEXT NOT NULL CHECK (change IN ('added', 'removed', 'type')),
+    column_name  TEXT NOT NULL,
+    old_type     TEXT,
+    new_type     TEXT
+);
+-- A type change waits for an admin: its file is 'pending' (out of every view) until confirmed
+-- (back to 'registered') or rejected ('quarantined', kept in raw/ but never read).
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolution  TEXT;   -- confirmed | rejected
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE ops.schema_changes ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+-- deleting a file from the registry (tests, offboarding) takes its changes with it
+ALTER TABLE ops.schema_changes DROP CONSTRAINT IF EXISTS schema_changes_path_fkey;
+ALTER TABLE ops.schema_changes ADD CONSTRAINT schema_changes_path_fkey
+    FOREIGN KEY (path) REFERENCES ops.file_registry (path) ON DELETE CASCADE;
+
 -- Identity is the storage key (see lakehouse/tenants.py): no users table.
 DROP TABLE IF EXISTS ops.users;

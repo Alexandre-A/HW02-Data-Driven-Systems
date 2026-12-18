@@ -39,8 +39,10 @@ Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
 | Command | What it does |
 |---|---|
 | `lake up` | Creates the bucket, subscribes the webhook to `raw/`, applies `ops/schema.sql`. Safe to repeat. |
-| `lake datagen SOURCE [--format F] [--files N] [--rows N] [--tenant T]` | Drops synthetic files into `raw/`. Any source in any format. |
-| `lake watch` | Registers every file that lands in `raw/` (RustFS webhook). Catches up on start. |
+| `lake datagen SOURCE [--format F] [--files N] [--rows N] [--tenant T] [--drift add\|drop\|type]` | Drops synthetic files into `raw/`. Any source in any format; `--drift` changes the schema. |
+| `lake watch` | Registers every file that lands in `raw/` (RustFS webhook) and checks its schema. Catches up on start. |
+| `lake drift list [--source S]` / `pending` | Schema changes noticed (column added, removed, new type) and the files waiting for a decision. |
+| `lake drift confirm FILE` / `reject FILE` | A file with a type change: back into the views, or quarantined. Admin only. |
 | `lake query "SQL"` | Runs one query over the `bronze_<source>` views. |
 | `lake shell` | Interactive SQL. Also `.status`, `.compact` / `.optimize <source> <zone> <day>`, `.quit`. |
 | `lake middleware status` | Per partition: raw files, size, compacted files; per source: queries and p95; Delta files per partition. |
@@ -122,6 +124,32 @@ For a quick demo, lower them on the command line:
 
 ```bash
 COMPACT_WINDOW_MIN=5 COMPACT_MIN_P95_MS=200 COMPACT_QUIET_MIN=0.5 COMPACT_INTERVAL_S=5 uv run lake middleware run
+```
+
+### Schema drift
+
+When `lake watch` registers a file, it reads the file's columns (name and type, as DuckDB sees them)
+and compares them with the last accepted schema of the same source **and format** (formats type
+things differently: an Excel number is a `DOUBLE`, a JSON one a `BIGINT`). The first file sets it.
+Each difference goes to `ops.schema_changes`, with the file:
+
+- **added / removed column**: accepted on its own. Views read files by column name, so the column is
+  `NULL` where a file doesn't have it; it never leaves the view. The file's schema becomes the new
+  version in `ops.schemas`.
+- **type change**: one file would change the column's type for the whole view (numbers become
+  text). The file becomes **`pending`**: out of every view until an admin decides.
+  `lake drift confirm <file>` puts it back (`registered`) and accepts its types;
+  `lake drift reject <file>` keeps it out for good (`quarantined`: still in `raw/`, never read).
+  A confirmed type change can't be appended to the Delta table, so the policy leaves that partition
+  raw (`NOT no type drift`); it stays queryable.
+
+```bash
+uv run lake datagen kpis --tenant nike --format csv                 # reference
+uv run lake datagen kpis --tenant nike --format csv --drift add     # DRIFT kpis/csv: added channel VARCHAR
+uv run lake datagen kpis --tenant nike --format csv --drift type    # DRIFT ... type Impressions BIGINT -> VARCHAR, PENDING
+uv run lake drift list                                              # every change (PENDING / confirmed / rejected)
+uv run lake drift pending                                           # what waits for an admin
+uv run lake drift confirm kpis_..._xxxx.csv                         # or: reject
 ```
 
 ### Tenants
