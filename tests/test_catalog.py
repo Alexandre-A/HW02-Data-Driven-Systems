@@ -33,20 +33,45 @@ def test_every_silver_and_gold_view_has_a_description():
     assert names <= set(catalog.DESCRIPTIONS)
 
 
-def test_lineage_goes_from_gold_down_to_the_files():
-    edges = set(catalog.lineage())
+def test_lineage_comes_from_what_each_view_really_reads(bronze_lake):
+    """Edges are read from the views' SQL in the session, not from a list kept by hand."""
+    edges = set(catalog.lineage(full_con(bronze_lake)))
     assert ("gold_overview", "gold_fact_campaign_month") in edges
     assert ("gold_fact_campaign_month", "silver_kpis") in edges
     assert ("silver_kpis", "bronze_kpis") in edges
+    assert ("silver_kpis", "dim_figure_alias") in edges                # a real read no list had
     assert ("bronze_kpis", "files: kpis") in edges
-    assert ("gold_fact_campaign_month", "silver_campaign_budget") in edges
-    assert ("silver_campaign_budget", "postgres: crm.campaign_budget") in edges
+    assert not any(a.startswith("silver_contracts") for a, _ in edges)   # no contract files: no view
 
 
-def test_lineage_can_be_limited_to_the_tables_a_session_has():
-    edges = catalog.lineage({"silver_kpis", "bronze_kpis"})
-    assert edges == [("bronze_kpis", "files: kpis"), ("silver_kpis", "bronze_kpis")]
-    assert 'digraph' in catalog.dot(edges)
+def test_a_new_source_shows_up_on_its_own(bronze_lake):
+    bronze_lake.add("sales", [{"store": "Lisboa", "amount": 1200}], "csv")
+    edges = set(catalog.lineage(full_con(bronze_lake)))
+    assert ("bronze_sales", "files: sales") in edges
+    assert not any(b == "bronze_sales" for _, b in edges)               # nothing reads it yet: no silver
+
+
+def test_the_files_node_says_what_the_view_reads(bronze_lake):
+    bronze_lake.gen("news", "csv")
+    labels = catalog.file_labels(full_con(bronze_lake))
+    assert labels["files: news"].splitlines()[1:] == ["2 raw (csv 1, jsonl 1)"]
+    assert labels["files: kpis"].splitlines()[1:] == ["1 raw (xlsx 1)"]
+
+
+def test_an_attached_database_is_a_leaf(bronze_lake):
+    """The CRM is attached Postgres in a session; here an attached DuckDB stands in for it."""
+    con = full_con(bronze_lake)
+    con.execute("ATTACH ':memory:' AS crm")
+    con.execute("CREATE SCHEMA crm.crm")
+    con.execute("CREATE TABLE crm.crm.campaign_budget (tenant_id VARCHAR)")
+    con.execute("CREATE VIEW silver_campaign_budget AS SELECT * FROM crm.crm.campaign_budget")
+    assert ("silver_campaign_budget", "duckdb: crm.campaign_budget") in set(catalog.lineage(con))
+
+
+def test_dot_draws_the_edges_with_their_labels(bronze_lake):
+    con = full_con(bronze_lake)
+    text = catalog.dot(catalog.lineage(con), catalog.file_labels(con))
+    assert "digraph" in text and '"bronze_kpis" -> "files: kpis"' in text and "1 raw (xlsx 1)" in text
 
 
 @pytest.mark.integration

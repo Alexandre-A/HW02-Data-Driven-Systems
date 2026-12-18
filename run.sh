@@ -29,6 +29,8 @@ done
 
 .venv/bin/lake watch          > >(sed -u 's/^/[watch]      /') 2>&1 &
 .venv/bin/lake middleware run > >(sed -u 's/^/[middleware] /') 2>&1 &
+.venv/bin/streamlit run app/streamlit_app.py --server.headless true --server.port "${APP_PORT:-8501}" \
+    --browser.gatherUsageStats false > >(sed -u 's/^/[app]        /') 2>&1 &
 
-echo "running... Ctrl+C to stop"
+echo "running... app on http://localhost:${APP_PORT:-8501} · Ctrl+C to stop"
 wait

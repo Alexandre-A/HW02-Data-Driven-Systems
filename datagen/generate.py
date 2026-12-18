@@ -10,6 +10,7 @@ import json
 import random
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -123,12 +124,44 @@ def to_csv(rows: list[dict]) -> bytes:
     return buf.getvalue().encode()
 
 
-def to_parquet(rows: list[dict]) -> bytes:
+def _copy(rows: list[dict], fmt: str) -> bytes:
+    """Rows written by DuckDB's COPY in `fmt` (parquet, avro)."""
     with tempfile.TemporaryDirectory() as tmp:
-        src, out = Path(tmp) / "rows.json", Path(tmp) / "out.parquet"
+        src, out = Path(tmp) / "rows.json", Path(tmp) / f"out.{fmt}"
         src.write_text(json.dumps(rows))
-        duckdb.sql(f"COPY (SELECT * FROM read_json('{src}')) TO '{out}' (FORMAT parquet)")
+        duckdb.sql(f"INSTALL avro; LOAD avro; COPY (SELECT * FROM read_json('{src}')) TO '{out}' (FORMAT {fmt})")
         return out.read_bytes()
+
+
+def to_parquet(rows: list[dict]) -> bytes:
+    return _copy(rows, "parquet")
+
+
+def to_avro(rows: list[dict]) -> bytes:
+    return _copy(rows, "avro")
+
+
+def to_orc(rows: list[dict]) -> bytes:
+    import pyarrow.orc
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "rows.json"
+        src.write_text(json.dumps(rows))
+        table = duckdb.sql(f"SELECT * FROM read_json('{src}')").to_arrow_table()
+    buf = io.BytesIO()
+    pyarrow.orc.write_table(table, buf)
+    return buf.getvalue()
+
+
+def to_xml(rows: list[dict]) -> bytes:
+    """<rows><row><column>value</column>...</row>...</rows>; lists and dicts as JSON text."""
+    root = ET.Element("rows")
+    for r in rows:
+        row = ET.SubElement(root, "row")
+        for k, v in r.items():
+            if v is not None:
+                ET.SubElement(row, k).text = str(_flat(v))
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def to_xlsx(rows: list[dict]) -> bytes:
@@ -155,7 +188,8 @@ def to_pdf(rows: list[dict]) -> bytes:
     return buf.getvalue()
 
 
-FORMATS = {"jsonl": to_jsonl, "csv": to_csv, "parquet": to_parquet, "xlsx": to_xlsx, "pdf": to_pdf}
+FORMATS = {"jsonl": to_jsonl, "csv": to_csv, "parquet": to_parquet, "avro": to_avro, "orc": to_orc,
+           "xml": to_xml, "xlsx": to_xlsx, "pdf": to_pdf}
 
 
 # ---------- drift: a source changing what it sends ----------

@@ -23,6 +23,14 @@ def test_every_source_in_every_format(source, fmt, tmp_path):
         n = len([json.loads(line) for line in data.decode().splitlines()])
     elif fmt in ("csv", "parquet"):
         n = duckdb.sql(f"SELECT count(*) FROM '{path}'").fetchall()[0][0]
+    elif fmt == "avro":
+        n = duckdb.sql(f"INSTALL avro; LOAD avro; SELECT count(*) FROM read_avro('{path}')").fetchall()[0][0]
+    elif fmt == "orc":
+        import pyarrow.orc
+        n = pyarrow.orc.ORCFile(str(path)).nrows
+    elif fmt == "xml":
+        import xml.etree.ElementTree as ET
+        n = len(ET.fromstring(data))
     elif fmt == "xlsx":
         n = openpyxl.load_workbook(path).active.max_row - 1
     else:

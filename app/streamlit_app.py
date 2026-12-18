@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from lakehouse import activity, catalog, dashboard, login, matching, schema_review, upload
+from lakehouse.arrival import api
 from lakehouse.access import QueryRefused
 
 st.set_page_config(page_title="Lakehouse", layout="wide")
@@ -105,8 +106,9 @@ def catalog_page(session) -> None:
         if files:
             st.dataframe(pd.DataFrame(files), hide_index=True, use_container_width=True)
     with t_lineage:
-        st.caption("Each table and what it is computed from, down to the files and the CRM.")
-        st.graphviz_chart(catalog.dot(catalog.lineage({t["name"] for t in tables})))
+        st.caption("Each table and what it is computed from, down to the files and the CRM, read from the SQL "
+                   "of the views in your session: a new source or view shows up on its own.")
+        st.graphviz_chart(catalog.dot(catalog.lineage(session.con), catalog.file_labels(session.con)))
 
 
 def upload_page(session) -> None:
@@ -118,23 +120,37 @@ def upload_page(session) -> None:
     known = sorted({f.get("source") for f in catalog.files(user, st.session_state.get("credentials"))} - {None} | {"kpis", "contracts", "news", "pageviews"})
     choice = st.selectbox("Source", known + ["(new source)"])
     source = st.text_input("New source name", placeholder="e.g. sales") if choice == "(new source)" else choice
-    f = st.file_uploader("File", type=sorted(upload.READERS))
-    if st.button("Upload", type="primary", disabled=f is None):
+    how = st.radio("From", ["File", "API URL"], horizontal=True)
+    if how == "File":
+        f = st.file_uploader("File", type=sorted(upload.READERS))
+        if not st.button("Upload", type="primary", disabled=f is None):
+            return
+        name, data = f.name, f.getvalue()
+    else:
+        url = st.text_input("URL", placeholder="https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
+                                               "en.wikipedia/all-access/user/Lionel_Messi/daily/20261201/20261210")
+        st.caption("The response is stored as it came (JSON, CSV or XML, by its Content-Type), like a file.")
+        if not st.button("Fetch", type="primary", disabled=not url):
+            return
         try:
-            stored = upload.upload(user, st.session_state.get("credentials"), source, f.name, f.getvalue())
-        except upload.UploadRefused as e:
+            fmt, data = api.get(url.strip(), public_only=True)
+        except api.ApiRefused as e:
             st.error(str(e))
             return
-        st.success(f"Stored and registered: {stored.path}")
-        if stored.changes:
-            listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
-            if stored.pending:
-                st.warning("Its column types differ from what this source sent before, so it is **pending**: "
-                           "out of every view until the admin confirms or rejects it.\n\n" + listed)
-            else:
-                st.info("Its columns differ from what this source sent before (accepted; missing columns "
-                        "read as empty):\n\n" + listed)
-        st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
+        name = f"{source or 'api'}.{fmt}"
+    try:
+        stored = upload.upload(user, st.session_state.get("credentials"), source, name, data)
+    except upload.UploadRefused as e:
+        st.error(str(e))
+        return
+    st.success(f"Stored and registered: {stored.path}")
+    if stored.changes:
+        listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
+        rescued = "".join(f"\n- `{col}` stays {typ}: {total - fit} of {total} values kept as they came "
+                          f"(`_rescued_data`), silver reads {ok} of {total}" for col, typ, total, fit, ok in stored.rescued)
+        st.info("Its columns differ from what this source sent before (accepted; missing columns read as "
+                "empty):\n\n" + listed + (f"\n\nSent with another type:{rescued}" if rescued else ""))
+    st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
 
 
 SERIES = ["#257de0", "#f47230", "#00b894"]       # categorical slots 1-3: colourblind-safe as a set
@@ -225,39 +241,12 @@ def activity_page(session) -> None:
 def schema_page(session) -> None:
     st.header("Schema changes")
     st.caption("Drift is checked when a file arrives, per zone: each tenant (and public) keeps its own "
-               "reference schema. Added or removed columns are accepted on their own; a column that "
-               "changes type holds the file out of every view until you decide.")
+               "reference schema. Added or removed columns are accepted; a column sent with another type keeps "
+               "its type, and the values that don't fit are kept as they came in `_rescued_data`, where silver "
+               "reads them back. No file waits for a decision; the admin can still quarantine one (`lake drift reject`).")
     user = session.user
     if user.tenant is not None:
-        st.caption(f"You see and decide the changes of your own zone ({user.tenant}). Type changes are "
-                   "decided by the admin.")
-    st.subheader("Pending")
-    if user.tenant is not None:
-        mine = sorted({h["file"] for h in schema_review.history(user) if h["state"] == "pending"})
-        if mine:
-            st.warning("Waiting for the admin (out of every view until then):\n\n"
-                       + "\n".join(f"- {f}" for f in mine))
-        else:
-            st.success("Nothing of yours waits for a decision.")
-    waiting = schema_review.pending(user) if user.tenant is None else []
-    if user.tenant is None and not waiting:
-        st.success("Nothing waits for a decision.")
-    for p in waiting:
-        name = p["path"].rsplit("/", 1)[-1]
-        with st.container(border=True):
-            st.markdown(f"**{name}** · {p['source']} / {p['format']} · zone **{p['zone']}** "
-                        f"(reaches {p['reaches']}) · arrived {p['registered_at']:%Y-%m-%d %H:%M}")
-            st.markdown("  \n".join(f"`{c}`: {old} → **{new}**" for c, old, new in p["changes"]))
-            st.caption("Views it would change: " + " → ".join(p["affected"]))
-            left, right, _ = st.columns([1, 1, 10], gap="small")
-            if left.button("Confirm", key=f"confirm-{p['path']}", type="primary"):
-                schema_review.confirm(user, p["path"])
-                st.toast(f"{name}: confirmed, its schema is now the reference for {p['zone']}")
-                st.rerun()
-            if right.button("Reject", key=f"reject-{p['path']}"):
-                schema_review.reject(user, p["path"])
-                st.toast(f"{name}: rejected, kept in raw/ but never read")
-                st.rerun()
+        st.caption(f"You see the changes of your own zone ({user.tenant}).")
     st.subheader("Suggested renames")
     st.caption("A file that drops one column and adds another of the same type with a similar name "
                "probably renamed it. Drift accepts both on their own, so until it is decided, that column "

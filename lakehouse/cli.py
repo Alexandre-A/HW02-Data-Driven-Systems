@@ -25,7 +25,7 @@ def up() -> None:
 @app.command()
 def datagen(
     source: str = typer.Argument(..., help="One of: news, pageviews, kpis, contracts."),
-    fmt: str = typer.Option("jsonl", "--format", help="One of: jsonl, csv, parquet, xlsx, pdf."),
+    fmt: str = typer.Option("jsonl", "--format", help="One of: jsonl, csv, parquet, avro, orc, xml, xlsx, pdf."),
     files: int = typer.Option(1, help="How many files to drop."),
     rows: int = typer.Option(20, help="Rows per file."),
     tenant: str = typer.Option(None, help="Tenant for private sources (default: every tenant)."),
@@ -52,6 +52,24 @@ def datagen(
 
 
 @app.command()
+def api(
+    url: str = typer.Argument(..., help="e.g. a Wikimedia pageviews URL (JSON)."),
+    source: str = typer.Option(..., help="Source name: the bronze view is bronze_<source>."),
+    tenant: str = typer.Option(None, help="Store in this tenant's private zone (default: public)."),
+    every: float = typer.Option(0, help="Fetch again every N seconds (0: once)."),
+) -> None:
+    """Fetch an API response into raw/, as it came (JSON, CSV or XML). The watcher registers it."""
+    from lakehouse.arrival import api as api_source
+
+    if every > 0:
+        api_source.poll(url, source, every, tenant, log=typer.echo)
+    try:
+        typer.echo(api_source.fetch(url, source, tenant))
+    except api_source.ApiRefused as e:
+        raise typer.Exit(f"REFUSED: {e}")
+
+
+@app.command()
 def watch() -> None:
     """Register new files that land in raw/ (no conversion), as RustFS reports them, and check their schema."""
     from lakehouse.arrival import watcher
@@ -68,12 +86,16 @@ def watch() -> None:
             with lock, ops.connect() as pg:
                 changes = drift.check(pg, con, f"s3://{settings.bucket}", f)
         except Exception as e:      # a file we can't read must not stop the watcher
-            typer.echo(f"  drift check failed: {e}")
+            typer.echo(f"  drift check failed: {' '.join(str(e).split())[:200]}")
             return
         for change, column, old, new in changes:
-            typer.echo(f"  DRIFT {f.source}/{f.format}: {change} {column} {old or ''}{' -> ' if old and new else ''}{new or ''}")
-        if drift.needs_confirmation(changes):
-            typer.echo(f"  PENDING {f.path.rsplit('/', 1)[-1]}: out of the views until `lake drift confirm|reject` (admin)")
+            typer.echo(f"  DRIFT {f.source}/{f.format} ({f.zone}): {change} {column} "
+                       f"{old or ''}{' -> ' if old and new else ''}{new or ''}")
+        if any(c[0] == "type" for c in changes):
+            with ops.connect() as pg:
+                for column, ref, total, fit, recovered in drift.type_changes(pg, f.path):
+                    typer.echo(f"  RESCUED {column}: {total - fit} of {total} values kept in _rescued_data "
+                               f"({ref} stays); silver recovers {recovered} of {total}")
 
     typer.echo(f"listening for RustFS events on :{settings.webhook_port}/webhook (Ctrl+C to stop)")
     try:
@@ -82,66 +104,41 @@ def watch() -> None:
         typer.echo("watch stopped")
 
 
-drift_app = typer.Typer(no_args_is_help=True, help="Schema drift: what changed, and type changes waiting for an admin.")
+drift_app = typer.Typer(no_args_is_help=True, help="Schema drift: what changed (and what was rescued); quarantine a file.")
 app.add_typer(drift_app, name="drift")
 
 
 @drift_app.command("list")
 def drift_list(source: str = typer.Option(None, help="Only this source."),
                limit: int = typer.Option(30, help="How many changes, newest first.")) -> None:
-    """Schema changes the watcher noticed: columns added, removed or with a new type, and the file that brought them."""
+    """Schema changes the watcher noticed: columns added, removed or sent with another type (and how many
+    of those values were rescued), with the file that brought them."""
     from lakehouse import ops
 
     with ops.connect() as pg:
         rows = pg.execute(
             "SELECT c.ts, c.source, c.format, r.zone, c.change, c.column_name, c.old_type, c.new_type, c.path, "
-            "       CASE WHEN r.status = 'pending' THEN 'PENDING' ELSE coalesce(c.resolution, '') END "
+            "       c.values_total, c.values_fit, c.values_converted, r.status "
             "FROM ops.schema_changes c JOIN ops.file_registry r USING (path) "
             "WHERE %s::text IS NULL OR c.source = %s ORDER BY c.id DESC LIMIT %s", (source, source, limit)).fetchall()
     if not rows:
         typer.echo("no schema changes")
-    for ts, src, fmt, zone, change, column, old, new, path, state in rows:
+    for ts, src, fmt, zone, change, column, old, new, path, total, fit, recovered, status in rows:
         types = f"{old} -> {new}" if change == "type" else (new or old)
+        note = f"rescued {total - fit}/{total}, silver recovers {recovered}" if change == "type" and total is not None else ""
         typer.echo(f"{ts:%Y-%m-%d %H:%M:%S}  {src}/{fmt:<8} {zone:<8} {change:<8} {column:<14} {types:<22} "
-                   f"{path.rsplit('/', 1)[-1]:<28} {state}")
-
-
-@drift_app.command("pending")
-def drift_pending() -> None:
-    """Files with a type change, out of the views until an admin confirms or rejects them."""
-    from lakehouse import ops
-
-    with ops.connect() as pg:
-        rows = pg.execute(
-            "SELECT r.path, r.zone, string_agg(c.column_name || ' ' || c.old_type || ' -> ' || c.new_type, ', ') "
-            "FROM ops.file_registry r JOIN ops.schema_changes c USING (path) "
-            "WHERE r.status = 'pending' AND c.change = 'type' GROUP BY r.path, r.zone ORDER BY r.path").fetchall()
-    if not rows:
-        typer.echo("nothing pending")
-    for path, zone, types in rows:
-        typer.echo(f"{path.rsplit('/', 1)[-1]:<28} {zone:<8} {types}")
-
-
-@drift_app.command("confirm")
-def drift_confirm(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
-    """Accept the new types: the file goes back into the views, and its schema is the one to compare with now."""
-    from lakehouse import bronze, drift, ops
-
-    admin_only()
-    with ops.connect() as pg:
-        path = drift.confirm(pg, bronze.duck(), f"s3://{settings.bucket}", file, settings.s3_access_key)
-    typer.echo(f"confirmed {path}: back in the views")
+                   f"{path.rsplit('/', 1)[-1]:<28} {note}{' QUARANTINED' if status == 'quarantined' else ''}")
 
 
 @drift_app.command("reject")
-def drift_reject(file: str = typer.Argument(..., help="File name (or full path) from `lake drift pending`.")) -> None:
-    """Keep the file out for good: quarantined (stays in raw/, never read)."""
+def drift_reject(file: str = typer.Argument(..., help="File name (or full path), e.g. from `lake drift list`.")) -> None:
+    """Quarantine a file that is plain wrong: it stays in raw/ but is never read again."""
     from lakehouse import drift, ops
 
     admin_only()
     with ops.connect() as pg:
         path = drift.reject(pg, file, settings.s3_access_key)
-    typer.echo(f"rejected {path}: quarantined")
+    typer.echo(f"quarantined {path}: kept in raw/, never read")
 
 
 def run_sql(con, sql: str, built: dict) -> dict:
@@ -256,7 +253,7 @@ def optimize_partition(source: str, zone: str, day: str) -> None:
         removed, added, version = compaction.optimize(pg, f"s3://{settings.bucket}", source, zone,
                                                       date.fromisoformat(day), storage.delta_options())
     typer.echo(f"{removed} Delta file(s) rewritten into {added} (version {version}); "
-               f"the old ones are deleted by vacuum after {settings.compact_vacuum_hours}h")
+               f"vacuum deletes the old ones once no reader has them leased")
 
 
 @middleware.command()
@@ -297,20 +294,20 @@ def run(
     import time
     from datetime import datetime, timezone
 
-    from lakehouse import bronze, storage
+    from lakehouse import bronze, ops, storage
     from lakehouse.middleware import compact as compaction
     from lakehouse.middleware import monitor, policy
 
     s = settings
     typer.echo(f"policy: queries>={s.compact_min_queries} in {s.compact_window_min}min, p95>={s.compact_min_p95_ms:g}ms, "
                f"files>={s.compact_min_files}, avg<{s.compact_max_avg_kb:g}KB, quiet>={s.compact_quiet_min:g}min; "
-               f"optimize delta files>={s.compact_delta_min_files}, vacuum after {s.compact_vacuum_hours}h; "
+               f"optimize delta files>={s.compact_delta_min_files}, vacuum unleased files; "
                f"every {s.compact_interval_s:g}s")
     root = f"s3://{s.bucket}"
     con = None
     while True:
         decisions = policy.decide(monitor.partitions(), monitor.latency(s.compact_window_min), s,
-                                  datetime.now(timezone.utc), monitor.type_drift())
+                                  datetime.now(timezone.utc))
         for d in decisions:
             name = f"{d.source}/{d.zone}/{d.day}"
             if not d.compact:
@@ -333,7 +330,9 @@ def run(
                 optimize_partition(d.source, d.zone, str(d.day))
         if not dry_run:
             for source, zone in sorted({(p[0], p[1]) for p in delta}):
-                if n := compaction.vacuum(root, source, zone, s.compact_vacuum_hours, storage.delta_options()):
+                with ops.connect() as pg:
+                    n = compaction.vacuum(pg, root, source, zone, s.compact_vacuum_hours, storage.delta_options())
+                if n:
                     typer.echo(f"vacuum   delta {source}/{zone}: {n} old file(s) deleted")
         if once:
             break
@@ -342,6 +341,41 @@ def run(
         except KeyboardInterrupt:
             typer.echo("middleware stopped")
             break
+
+
+bench_app = typer.Typer(no_args_is_help=True, help="Benchmarks E1-E7: numbers for the report (lakehouse/bench.py).")
+app.add_typer(bench_app, name="bench")
+
+
+@bench_app.command("run")
+def bench_run(
+    only: list[str] = typer.Option(None, "--only", help="small_files, formats, raw_vs_delta, consistency, arrival, "
+                                                        "policy, drift (repeat --only for several). Default: all."),
+    quick: bool = typer.Option(False, "--quick", help="Smaller sizes and shorter runs, to check it works (~4 min)."),
+    keep: bool = typer.Option(False, "--keep", help="Leave the benchmark's files and ops rows in place."),
+) -> None:
+    """Run the benchmarks against the running stack (~15 min) and write the report. Results in bench/results/.
+    E5 (arrival) needs the watcher running (./run.sh); the other scenarios don't."""
+    from lakehouse import bench, bench_report
+
+    path = bench.run(only, quick, keep)
+    typer.echo(f"report: {bench_report.report(path)}")
+
+
+@bench_app.command("report")
+def bench_report_cmd(csv_file: str = typer.Argument(None, help="A results CSV (default: the latest).")) -> None:
+    """Charts (bench/results/charts/) and bench/results/RESULTS.md from a run."""
+    from lakehouse import bench_report
+
+    typer.echo(f"report: {bench_report.report(csv_file)}")
+
+
+@bench_app.command("clean")
+def bench_clean() -> None:
+    """Delete what benchmark runs left behind (after a crash or --keep)."""
+    from lakehouse import bench
+
+    typer.echo(f"{bench.clean_all()} benchmark source(s) cleaned")
 
 
 def admin_only() -> None:

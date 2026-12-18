@@ -108,7 +108,7 @@ def test_admin_has_a_schema_changes_page(app):
     assert "Schema changes" in app.sidebar.radio[0].options
     app.sidebar.radio[0].set_value("Schema changes").run()
     assert not app.exception and not app.error
-    assert any("Pending" in s.value for s in app.subheader)
+    assert not any("Pending" in s.value for s in app.subheader)        # no decision on type changes any more
     assert any("History" in s.value for s in app.subheader)
     assert any("Suggested renames" in s.value for s in app.subheader)
     assert any("Missing columns" in s.value for s in app.subheader)

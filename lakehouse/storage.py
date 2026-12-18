@@ -45,6 +45,19 @@ def put_bytes(key: str, data: bytes, bucket: str = settings.bucket) -> None:
     s3_client().put_object(Bucket=bucket, Key=key, Body=data)
 
 
+def exists(key: str, bucket: str = settings.bucket) -> bool:
+    """Whether an object is there (a HEAD request)."""
+    from botocore.exceptions import ClientError
+
+    try:
+        s3_client().head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+
+
 def list_objects(prefix: str, bucket: str = settings.bucket):
     """Yield every object under a prefix (dicts with Key, Size, ETag, LastModified)."""
     pages = s3_client().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)

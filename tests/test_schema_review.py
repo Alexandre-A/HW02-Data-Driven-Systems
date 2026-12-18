@@ -1,4 +1,5 @@
-"""The admin's schema review: pending files, confirm / reject, history, and which views a change reaches."""
+"""Schema review: the drift history (with what each type change rescued), quarantine by the admin, and
+which views a change reaches."""
 import random
 import uuid
 from datetime import datetime, timezone
@@ -31,18 +32,16 @@ def test_who_a_zone_reaches():
     assert schema_review.reaches("nike") == "nike only"
 
 
-def test_only_the_admin_decides_type_changes():
-    for call in (lambda: schema_review.pending(NIKE),
-                 lambda: schema_review.confirm(NIKE, "x.csv"), lambda: schema_review.reject(NIKE, "x.csv")):
-        with pytest.raises(PermissionError):
-            call()
+def test_only_the_admin_quarantines():
+    with pytest.raises(PermissionError):
+        schema_review.reject(NIKE, "x.csv")
 
 
 # ---------- against Postgres ----------
 
 @pytest.fixture
 def drifted(tmp_path, pg_admin):
-    """Two files of a throwaway nike source whose second and third change a column's type: pending."""
+    """Three files of a throwaway nike source whose second and third change a column's type."""
     from lakehouse import drift, ops
     from lakehouse.arrival.watcher import parse_key
     from lakehouse.bronze import prepare
@@ -70,25 +69,22 @@ def _status(pg, path):
 
 
 @pytest.mark.integration
-def test_pending_lists_each_file_with_its_type_changes_and_reach(drifted):
+def test_type_changes_are_in_the_views_and_in_the_history_with_their_counts(drifted, pg_admin):
     source, files, _ = drifted
-    mine = [p for p in schema_review.pending(ADMIN) if p["source"] == source]
-    assert [p["path"] for p in mine] == [files["typed"], files["typed2"]]
-    assert mine[0]["zone"] == "nike" and mine[0]["reaches"] == "nike only"
-    assert ("Impressions", "BIGINT", "VARCHAR") in mine[0]["changes"]
-    assert mine[0]["affected"] == [f"bronze_{source}"]
+    assert _status(pg_admin, files["typed"]) == "registered"           # no decision: in at once
+    rows = [h for h in schema_review.history(ADMIN, limit=500) if h["source"] == source and h["change"] == "type"]
+    assert {(h["file"], h["state"]) for h in rows} == {("typed.csv", "rescued"), ("typed2.csv", "rescued")}
+    assert all((h["values_total"], h["values_fit"], h["values_converted"]) == (3, 0, 3) for h in rows)
 
 
 @pytest.mark.integration
-def test_confirm_and_reject_record_the_admin(drifted, pg_admin):
-    source, files, root = drifted
-    schema_review.confirm(ADMIN, files["typed"], root=root)
+def test_quarantine_records_the_admin(drifted, pg_admin):
+    source, files, _ = drifted
     schema_review.reject(ADMIN, files["typed2"])
-    assert _status(pg_admin, files["typed"]) == "registered"
     assert _status(pg_admin, files["typed2"]) == "quarantined"
     rows = {(h["file"], h["state"], h["resolved_by"]) for h in schema_review.history(ADMIN, limit=500)
             if h["source"] == source and h["change"] == "type"}
-    assert rows == {("typed.csv", "confirmed", "admin"), ("typed2.csv", "rejected", "admin")}
+    assert ("typed2.csv", "quarantined", "admin") in rows
 
 
 @pytest.mark.integration

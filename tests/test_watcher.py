@@ -61,3 +61,29 @@ def test_source_names_that_could_break_sql_are_ignored(source):
 
 def test_tenant_names_that_could_break_sql_are_ignored():
     assert parse_key("raw/private/tenant_id=nike'x/kpis/arrival_date=2026-12-16/k.csv") is None
+
+
+# ---------- late events ----------
+
+class FakeCon:
+    """Records the registry inserts (rowcount 1: always new)."""
+    def __init__(self):
+        self.paths = []
+
+    def execute(self, sql, params):
+        self.paths.append(params[0])
+        return type("Cur", (), {"rowcount": 1})()
+
+
+def test_an_event_for_a_file_already_deleted_is_ignored():
+    """RustFS sends events with a delay: a file created and deleted at once (a test, a mistake) must not be
+    registered, or the registry points at nothing and every view of its source fails."""
+    from lakehouse.arrival.watcher import from_event
+
+    body = {"Records": [{"s3": {"object": {"key": k, "size": 1, "eTag": "e"}}}
+                        for k in ("raw/public/news/arrival_date%3D2026-12-18/here.csv",
+                                  "raw/public/news/arrival_date%3D2026-12-18/gone.csv")]}
+    con = FakeCon()
+    got = from_event(con, body, exists=lambda key: not key.endswith("gone.csv"))
+    assert [f.path for f in got] == ["raw/public/news/arrival_date=2026-12-18/here.csv"]
+    assert con.paths == ["raw/public/news/arrival_date=2026-12-18/here.csv"]

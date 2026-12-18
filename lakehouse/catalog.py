@@ -4,6 +4,10 @@ Tables and columns come from the user's own DuckDB session (only views built fro
 see exist there). Files come from what the user's own RustFS key can list, with their status from
 ops.file_registry. So storage, not this code, decides what a tenant sees.
 """
+import json
+import re
+from collections import Counter
+
 import duckdb
 
 from lakehouse import gold, ops, silver, upload
@@ -87,29 +91,106 @@ def files(user: User, credentials: tuple[str, str] | None = None) -> list[dict]:
     return rows
 
 
-def lineage(present: set[str] | None = None) -> list[tuple[str, str]]:
-    """(table, what it reads) edges from gold down to files and the CRM. With `present`, only edges
-    whose table is in it (the tables a session has)."""
+LAYER_PREFIXES = ("bronze_", "silver_", "gold_", "dim_")
+
+
+def _query_of(sql: str) -> str:
+    """The SELECT of a `CREATE VIEW name AS SELECT ...` statement."""
+    return re.split(r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\w*\s+)?VIEW\s+.+?\s+AS\s+", sql, maxsplit=1)[-1]
+
+
+def _walk(node, visit) -> None:
+    if isinstance(node, dict):
+        visit(node)
+        for v in node.values():
+            _walk(v, visit)
+    elif isinstance(node, list):
+        for v in node:
+            _walk(v, visit)
+
+
+def _tree(con, sql: str) -> dict:
+    """DuckDB's parse tree of a view's query (json_serialize_sql: parsed, not bound, so nothing runs)."""
+    return json.loads(con.execute("SELECT json_serialize_sql(?)", [_query_of(sql)]).fetchone()[0])
+
+
+def _views(con) -> dict[str, str]:
+    """{view: SQL} of the session's views of the four layers."""
+    return {n: q for n, q in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE NOT internal").fetchall()
+            if n.startswith(LAYER_PREFIXES)}
+
+
+def lineage(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
+    """(table, what it reads) edges, read from the SQL of the views in `con`: exactly what each view reads,
+    so a new view or source shows up on its own and nothing kept by hand can go stale. A bronze view reads
+    files ("files: <source>", see file_labels); a table of an attached database (the CRM, in Postgres) is
+    shown as "<type>: <schema>.<table>"."""
+    views = _views(con)
+    local = {r[0] for r in con.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() "
+        "UNION SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()}
+    attached = dict(con.execute("SELECT database_name, type FROM duckdb_databases()").fetchall())
+    current = con.execute("SELECT current_database()").fetchone()[0]
     edges = set()
-    for view, reads in gold.READS.items():
-        edges |= {(view, r) for r in reads}
-    edges.add(("gold_fact_campaign_month", "silver_campaign_budget"))
-    edges.add(("silver_campaign_budget", "postgres: crm.campaign_budget"))
-    for view, sources in silver.DEPENDS.items():
-        edges |= {(view, f"bronze_{s}") for s in sources}
-        edges |= {(f"bronze_{s}", f"files: {s}") for s in sources}
-    if present is not None:
-        edges = {(a, b) for a, b in edges if a in present}
+    for view, sql in views.items():
+        if view.startswith("bronze_"):
+            edges.add((view, f"files: {view.removeprefix('bronze_')}"))
+            continue
+        refs = set()
+        _walk(_tree(con, sql), lambda n: n.get("type") == "BASE_TABLE" and refs.add(
+            (n.get("catalog_name") or "", n.get("schema_name") or "", n["table_name"])))
+        for catalog_name, schema, table in refs:
+            if catalog_name and catalog_name != current and catalog_name in attached:
+                edges.add((view, f"{attached[catalog_name]}: {schema or 'main'}.{table}"))
+            elif table in local and table != view:         # a view or table, not a CTE of the query
+                edges.add((view, table))
     return sorted(edges)
 
 
-def dot(edges: list[tuple[str, str]]) -> str:
-    """Graphviz text for the lineage edges (st.graphviz_chart draws it)."""
+def _strings(node) -> list[str]:
+    """Every string constant under a parse-tree node."""
+    out = []
+    _walk(node, lambda n: n.get("class") == "CONSTANT" and (n.get("literal") or {}).get("kind") == "STRING"
+          and out.append(n["literal"]["text"]))
+    return out
+
+
+def file_labels(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
+    """{"files: <source>": label} saying what each bronze view reads, from its SQL: the raw files it reads,
+    by format, and the rows it takes from the Delta table (files compacted, Delta data files)."""
+    labels = {}
+    for view, sql in _views(con).items():
+        if not view.startswith("bronze_"):
+            continue
+        read, compacted = set(), set()
+
+        def visit(n):
+            if n.get("class") == "FUNCTION" and str(n.get("function_name", "")).startswith("read_"):
+                read.update(_strings(n.get("arguments", [])))
+            elif n.get("class") == "OPERATOR" and n.get("type") == "COMPARE_IN":
+                compacted.update(_strings(n.get("children", [])[1:]))
+
+        _walk(_tree(con, sql), visit)
+        delta = {p for p in read if "/optimized/" in p}
+        raw = read - delta
+        formats = Counter(p.rsplit(".", 1)[-1].lower() for p in raw)
+        lines = [f"files: {view.removeprefix('bronze_')}"]
+        if raw:
+            lines.append(f"{len(raw)} raw ({', '.join(f'{f} {n}' for f, n in sorted(formats.items()))})")
+        if compacted:
+            lines.append(f"{len(compacted)} compacted -> {len(delta)} Delta file{'s' if len(delta) != 1 else ''}")
+        labels[lines[0]] = "\n".join(lines)
+    return labels
+
+
+def dot(edges: list[tuple[str, str]], labels: dict[str, str] | None = None) -> str:
+    """Graphviz text for the lineage edges (st.graphviz_chart draws it); `labels` from file_labels."""
     colour = {"bronze": "#cd7f32", "silver": "#a8a9ad", "gold": "#d4af37"}
     nodes = {n for e in edges for n in e}
     lines = ["digraph { rankdir=LR; node [shape=box, style=filled, fontname=Helvetica];"]
     for n in sorted(nodes):
         fill = "#dddddd" if ":" in n else colour[_layer(n)]
-        lines.append(f'  "{n}" [fillcolor="{fill}"];')
+        label = (labels or {}).get(n, n).replace('"', "'").replace("\n", "\\n")
+        lines.append(f'  "{n}" [fillcolor="{fill}", label="{label}"];')
     lines += [f'  "{a}" -> "{b}";' for a, b in edges]
     return "\n".join(lines + ["}"])

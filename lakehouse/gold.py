@@ -106,8 +106,9 @@ def _campaign_month(con, have: set[str]) -> list[str]:
                                _source_file AS source
                         FROM silver_kpis WHERE figure_id IS NOT NULL""")
     if "silver_campaign_budget" in have:
-        parts.append(f"""SELECT tenant_id, figure_id, CAST(month AS DATE), NULL, NULL, budget_eur, spent_eur,
-                                {CRM_TOKEN}
+        # named columns: with no KPI files yet this is the only part, and its names are the view's
+        parts.append(f"""SELECT tenant_id, figure_id, CAST(month AS DATE) AS month, NULL::BIGINT AS impressions,
+                                NULL::BIGINT AS engagements, budget_eur, spent_eur, {CRM_TOKEN} AS source
                          FROM silver_campaign_budget""")
     if not parts:
         return []

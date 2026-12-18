@@ -105,13 +105,11 @@ def test_upload_uses_the_users_own_key(nike):
 
 
 @pytest.mark.integration
-def test_upload_runs_the_drift_check_and_a_type_change_waits_for_the_admin(nike, pg_admin):
+def test_upload_runs_the_drift_check_and_a_type_change_still_goes_in(nike, pg_admin):
     session, key, uploaded = nike
     first = upload.upload(NIKE, key, "kpis", "drift.xlsx", _xlsx(5))
     second = upload.upload(NIKE, key, "kpis", "drift.xlsx", _xlsx("five"))     # a number sent as text
     uploaded += [first.path, second.path]
-    assert not first.pending
     assert ("type", "Impressions") in [(c[0], c[1]) for c in second.changes]
-    assert second.pending
     status = pg_admin.execute("SELECT status FROM ops.file_registry WHERE path = %s", (second.path,)).fetchone()
-    assert status == ("pending",)                                       # out of every view until confirmed
+    assert status == ("registered",)                                    # in at once: "five" is rescued
