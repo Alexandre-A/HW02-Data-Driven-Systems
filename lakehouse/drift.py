@@ -15,10 +15,16 @@ No file waits for a decision:
   records how many values fit as they are and how many silver's rule recovers, for whoever looks.
 - `lake drift reject`: an admin quarantines a file that is plain wrong ('quarantined': kept in raw/,
   never read).
+- a file that can't be read at all (a truncated spreadsheet, say) is quarantined by the platform at
+  once (check_or_quarantine): left registered, it would make every view of its source fail, and with
+  them signing in for everyone who sees that zone.
 """
 import json
+from pathlib import Path
 
-from lakehouse import bronze, values
+import duckdb
+
+from lakehouse import bronze, storage, values
 
 # columns we add to every file ourselves (bronze.PATH_COLUMNS), not the source's
 OURS = {"arrival_date", "tenant_id", "visibility", "_source_file"}
@@ -105,13 +111,45 @@ def find(pg, name: str) -> str:
     return rows[0][0]
 
 
-def reject(pg, name: str, by: str) -> str:
-    """Quarantine a file that is plain wrong: 'quarantined' (still in raw/, never read again, even if it
-    was compacted: bronze only reads Delta rows of 'compacted' files)."""
-    path = find(pg, name)
+class Unreadable(Exception):
+    """A file that could not be read, and was quarantined."""
+
+
+def _reachable(root: str, path: str) -> bool:
+    """Whether the storage answers and has the file. DuckDB raises the same IOException for a corrupt
+    file as for a storage that is down; only the first is the file's fault."""
+    if root.startswith("s3://"):
+        try:
+            return storage.exists(path)
+        except Exception:
+            return False
+    return Path(f"{root}/{path}").is_file()
+
+
+def check_or_quarantine(pg, con, root: str, f) -> list[tuple]:
+    """check(), for a file that just arrived. A file that can't be read, while the storage has it, is
+    quarantined ('platform') and Unreadable raised; any other error is raised as it is, the file untouched."""
+    try:
+        return check(pg, con, root, f)
+    except duckdb.Error as e:
+        if not _reachable(root, f.path):
+            raise
+        quarantine(pg, f.path, "platform")
+        raise Unreadable(f"{f.path}: cannot read it ({' '.join(str(e).split())[:200]})") from e
+
+
+def quarantine(pg, path: str, by: str) -> None:
+    """Mark a file 'quarantined' (still in raw/, never read again, even if it was compacted: bronze only
+    reads Delta rows of 'compacted' files)."""
     with pg.transaction():
         pg.execute("UPDATE ops.file_registry SET status = 'quarantined' WHERE path = %s", (path,))
         pg.execute("UPDATE ops.schema_changes SET resolution = 'rejected', resolved_by = %s, resolved_at = now() "
                    "WHERE path = %s", (by, path))
         pg.execute("INSERT INTO ops.quarantine (path, by) VALUES (%s, %s) ON CONFLICT (path) DO NOTHING", (path, by))
+
+
+def reject(pg, name: str, by: str) -> str:
+    """An admin quarantines a file that is plain wrong (see quarantine)."""
+    path = find(pg, name)
+    quarantine(pg, path, by)
     return path

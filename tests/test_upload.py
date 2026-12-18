@@ -105,6 +105,22 @@ def test_upload_uses_the_users_own_key(nike):
 
 
 @pytest.mark.integration
+def test_an_unreadable_upload_is_refused_and_quarantined(nike, pg_admin):
+    """A truncated spreadsheet would break the tenant's kpis view, and signing in with it: it is
+    quarantined at once, the uploader told why, and the tenant's queries keep working."""
+    session, key, uploaded = nike
+    try:
+        with pytest.raises(upload.UploadRefused, match="quarantined"):
+            upload.upload(NIKE, key, "kpis", "cut_short.xlsx", b"PK\x03\x04 not really a spreadsheet")
+    finally:        # the fixture removes it even if the test fails: left registered, it breaks nike's views
+        rows = pg_admin.execute("SELECT path, status FROM ops.file_registry WHERE zone = 'nike' AND source = 'kpis' "
+                                "AND path LIKE '%/cut_short_%'").fetchall()
+        uploaded += [p for p, _ in rows]
+    assert [s for _, s in rows] == ["quarantined"]
+    session.run("SELECT count(*) FROM bronze_kpis")                  # still builds and runs
+
+
+@pytest.mark.integration
 def test_upload_runs_the_drift_check_and_a_type_change_still_goes_in(nike, pg_admin):
     session, key, uploaded = nike
     first = upload.upload(NIKE, key, "kpis", "drift.xlsx", _xlsx(5))

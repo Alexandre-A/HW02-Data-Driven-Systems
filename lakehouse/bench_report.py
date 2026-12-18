@@ -241,6 +241,40 @@ def findings(rows: list[dict]) -> list[str]:
                    f"rescued values right after every file: "
                    f"{'yes' if all(v == 1 for v in vals(pick(rows, 'drift', 'bronze_rows_ok'))) else 'no'}; "
                    f"compaction with rescued values: {'yes' if comp and comp[0]['value'] == '1' else 'no'}.")
+    if pick(rows, "layers", "total_ms"):
+        def lay(variant, layer):
+            return med(pick(rows, "layers", "total_ms", variant, f"{layer}:group_by"))
+        raw_b, raw_g, opt_b, opt_g = lay("raw", "bronze"), lay("raw", "gold"), lay("optimized", "bronze"), lay("optimized", "gold")
+        out.append(f"E8: on {med(pick(rows, 'layers', 'files')):,.0f} raw files, a group by on gold costs {ms(raw_g)} against "
+                   f"{ms(raw_b)} on bronze (+{ms(raw_g - raw_b)} for silver and gold); after compaction gold costs {ms(opt_g)} "
+                   f"({raw_g / opt_g:.1f}× faster), so compaction helps every layer.")
+    probes = pick(rows, "isolation", "probe_held")
+    if probes:
+        t, ad = (med(pick(rows, "isolation", "connect_ms", v)) for v in ("tenant", "admin"))
+        out.append(f"E10: {sum(vals(probes)):.0f}/{len(probes)} isolation probes held (files by path, globs, CRM rows "
+                   f"by name, local files, writes); a tenant's session opens in {ms(t)} (admin {ms(ad)}), and its "
+                   f"federated query (lake + CRM) takes {ms(med(pick(rows, 'isolation', 'query_ms', 'tenant', 'federated')))}.")
+    if pick(rows, "matching", "right"):
+        n = {k: med(pick(rows, "matching", k, "at_threshold")) for k in ("renames", "right", "wrong", "false_alarms", "negatives")}
+        out.append(f"E11: at similarity {med(pick(rows, 'matching', 'threshold')):.2f}, rename suggestions are right "
+                   f"{n['right']:.0f} times out of {n['right'] + n['wrong']:.0f} (precision {n['right'] / max(n['right'] + n['wrong'], 1):.2f}) "
+                   f"and find {n['right']:.0f} of {n['renames']:.0f} renames (recall {n['right'] / n['renames']:.2f}); "
+                   f"{n['false_alarms']:.0f} of {n['negatives']:.0f} unrelated column swaps get a suggestion. Misses are "
+                   "synonyms and renames that also change type: the owner maps those by hand.")
+    qps = pick(rows, "concurrency", "throughput_qps")
+    if qps:
+        lv = sorted({int(r["step"]) for r in qps})
+        d1, dn, sn = (med(pick(rows, "concurrency", "throughput_qps", v, n))
+                      for v, n in (("default_threads", lv[0]), ("default_threads", lv[-1]), ("shared_threads", lv[-1])))
+        out.append(f"E12: {lv[-1]} users at once on gold get {dn:,.0f} queries/s with DuckDB's default threads "
+                   f"({dn / d1:.1f}× one user's {d1:,.0f}) and {sn:,.0f} queries/s when the cores are shared out "
+                   f"(threads = cores / users); 0 failed or wrong results: "
+                   f"{'yes' if not any(vals(pick(rows, 'concurrency', 'errors'))) else 'no'}.")
+    rs = sorted({int(r["step"]) for r in pick(rows, "row_scale", "count_total_ms", "raw")})
+    if len(rs) >= 2:
+        a_, b_ = (med(pick(rows, "row_scale", "count_total_ms", "raw", s_)) for s_ in (rs[0], rs[-1]))
+        out.append(f"E13: in the same 100 files, {rs[-1] // rs[0]}× the rows ({rs[0]:,} → {rs[-1]:,}) make count(*) "
+                   f"{b_ / a_:.1f}× slower ({ms(a_)} → {ms(b_)}): volume costs far less than the number of files (E1).")
     return out
 
 
@@ -348,6 +382,79 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
         lines.append(f"\nCompaction with rescued values: {'✓' if comp and comp[0]['value'] == '1' else '✗'} "
                      f"({comp[0]['note'] if comp else '–'}). Quarantine: {'✓' if quar and quar[0]['value'] == '1' else '✗'} "
                      f"({quar[0]['note'] if quar else '–'}).\n")
+    if pick(rows, "layers", "total_ms"):
+        lines += ["## E8 · Layers\n",
+                  f"The same {med(pick(rows, 'layers', 'rows')):,.0f} pageviews in {med(pick(rows, 'layers', 'files')):,.0f} "
+                  "files, queried on bronze (the files as delivered), silver (typed, deduplicated, athletes resolved) and "
+                  "gold (monthly fact). Each time: views built from scratch, like a new session, then the query. Every "
+                  "layer's count and total views are checked.\n",
+                  "| layout | layer | count(*) | group by | … view build | overhead vs bronze |",
+                  "|---|---|---:|---:|---:|---:|"]
+        for variant in ("raw", "optimized"):
+            base = med(pick(rows, "layers", "total_ms", variant, "bronze:group_by"))
+            for layer in ("bronze", "silver", "gold"):
+                g = med(pick(rows, "layers", "total_ms", variant, f"{layer}:group_by"))
+                lines.append(f"| {variant} | {layer} | {ms(med(pick(rows, 'layers', 'total_ms', variant, f'{layer}:count')))} | "
+                             f"{ms(g)} | {ms(med(pick(rows, 'layers', 'views_ms', variant, f'{layer}:group_by')))} | "
+                             f"{'–' if layer == 'bronze' else '+' + ms(g - base)} |")
+        lines.append("")
+    if pick(rows, "isolation", "probe_held"):
+        lines += ["## E10 · Isolation\n",
+                  f"Two tenants, {med(pick(rows, 'isolation', 'files')):,.0f} KPI files each and their own CRM budgets, "
+                  "through the access layer (`access.connect`): the tenant's RustFS key, its CRM role (row-level "
+                  "security), a locked session. *engine* = the same views and query with no access layer.\n",
+                  "| session | open (views, CRM, lock) | lake query (silver) | federated query (gold + CRM) |",
+                  "|---|---:|---:|---:|"]
+        for v in ("engine", "tenant", "admin"):
+            fed = pick(rows, "isolation", "query_ms", v, "federated")
+            lines.append(f"| {v} | {ms(med(pick(rows, 'isolation', 'connect_ms', v)))} | "
+                         f"{ms(med(pick(rows, 'isolation', 'query_ms', v, 'lake')))} | {ms(med(fed)) if fed else '–'} |")
+        lines += ["", "Probes as tenant A (each must return only A's data, or be refused):\n",
+                  "| probe | held | what came back |", "|---|:-:|---|"]
+        for r in pick(rows, "isolation", "probe_held"):
+            lines.append(f"| {r['variant']} | {'✓' if r['value'] == '1' else '✗ LEAK'} | {r['note'][:100].replace('|', '/')} |")
+        lines.append("")
+    if pick(rows, "matching", "case"):
+        lines += ["## E11 · Rename matching\n",
+                  "`matching.pairs` on labelled schema changes (one file each: columns removed and added, as drift.py "
+                  f"records them). A case is right when exactly the true renames are suggested. Threshold "
+                  f"{med(pick(rows, 'matching', 'threshold')):.2f}.\n",
+                  "| kind of change | cases | right |", "|---|---:|---:|"]
+        cats = list(dict.fromkeys(r["variant"] for r in pick(rows, "matching", "case")))
+        for c in cats:
+            cs = pick(rows, "matching", "case", c)
+            lines.append(f"| {c} | {len(cs)} | {sum(vals(cs)):.0f} |")
+        lines += ["", "| threshold | precision | recall | false alarms |", "|---:|---:|---:|---:|"]
+        for r in pick(rows, "matching", "precision", "sweep"):
+            t = r["step"]
+            rec, fa = (pick(rows, "matching", k, "sweep", t) for k in ("recall", "false_alarms"))
+            lines.append(f"| {float(t):.2f} | {float(r['value']):.2f} | {float(rec[0]['value']):.2f} | {fa[0]['value']} |")
+        wrong = [r for r in pick(rows, "matching", "case") if r["value"] == "0"]
+        lines += ["", "Cases not right:\n"] + [f"- {r['variant']}: `{r['note']}`" for r in wrong] + [""]
+    if pick(rows, "concurrency", "throughput_qps"):
+        lines += ["## E12 · Concurrent users\n",
+                  f"Each user has an open session (views built once) and runs the gold group-by in a loop, on "
+                  f"{med(pick(rows, 'concurrency', 'files')):,.0f} files compacted + optimized. *default* = DuckDB "
+                  "uses every core in every session; *shared* = threads = cores / users.\n",
+                  "| threads | users | queries | p50 | p95 | queries/s | errors |", "|---|---:|---:|---:|---:|---:|---:|"]
+        for v in ("default_threads", "shared_threads"):
+            for n in sorted({int(r["step"]) for r in pick(rows, "concurrency", "throughput_qps", v)}):
+                q = sorted(vals(pick(rows, "concurrency", "query_ms", v, n)))
+                lines.append(f"| {v.split('_')[0]} | {n} | {len(q)} | {ms(statistics.median(q))} | {ms(p95(q))} | "
+                             f"{med(pick(rows, 'concurrency', 'throughput_qps', v, n)):,.1f} | "
+                             f"{med(pick(rows, 'concurrency', 'errors', v, n)):.0f} |")
+        lines.append("")
+    if pick(rows, "row_scale", "count_total_ms"):
+        lines += ["## E13 · Row scale\n", "Always 100 files (pageviews, JSON Lines); only the rows per file change. "
+                  "Compare with E1, where the rows stay and the files change.\n",
+                  "| rows | layout | count(*) | group by | count, ms per million rows |", "|---:|---|---:|---:|---:|"]
+        for n in sorted({int(r["step"]) for r in pick(rows, "row_scale", "count_total_ms")}):
+            for v in ("raw", "optimized"):
+                if pick(rows, "row_scale", "count_total_ms", v, n):
+                    lines.append(f"| {n:,} | {v} | {ms(med(pick(rows, 'row_scale', 'count_total_ms', v, n)))} | "
+                                 f"{ms(med(pick(rows, 'row_scale', 'group_by_total_ms', v, n)))} | "
+                                 f"{med(pick(rows, 'row_scale', 'count_ms_per_million_rows', v, n)):,.0f} |")
+        lines.append("")
     lines += ["## Time per scenario\n", "| scenario | s |", "|---|---:|"]
     lines += [f"| {r['scenario']} | {float(r['value']):,.0f} |" for r in rows if r["metric"] == "scenario_s"]
     lines += ["", "## Threats to validity\n",

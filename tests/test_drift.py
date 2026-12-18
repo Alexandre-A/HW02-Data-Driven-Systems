@@ -131,6 +131,65 @@ def test_a_type_change_lets_the_file_in_and_counts_its_values(registry, tmp_path
         assert status(typed2.path) == "quarantined"
 
 
+def _register_broken_xlsx(tmp_path, source, name="broken"):
+    """A truncated Excel file (an upload cut short), registered like any arrival."""
+    from lakehouse import ops
+    from lakehouse.arrival.watcher import parse_key
+
+    key = f"raw/private/tenant_id=nike/{source}/arrival_date=2026-12-18/{name}.xlsx"
+    (tmp_path / key).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / key).write_bytes(b"PK\x03\x04 not really a spreadsheet")
+    with ops.connect() as pg:
+        pg.execute("INSERT INTO ops.file_registry (path, zone, source, arrival_date, size_bytes, etag, format) "
+                   "VALUES (%s, 'nike', %s, '2026-12-18', 1, '', 'xlsx')", (key, source))
+    return parse_key(key)
+
+
+def test_an_unreadable_file_is_quarantined_so_its_source_still_builds(registry, tmp_path):
+    """A file that can't be read would make every view of its source fail (and with them, signing in).
+    The check quarantines it instead: kept in raw/, never read; the source's other files still are."""
+    import psycopg
+
+    from lakehouse import drift
+    from lakehouse.config import settings
+
+    con = duckdb.connect()
+    prepare(con)
+    root = str(tmp_path)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
+        good = registry("good")
+        assert drift.check_or_quarantine(pg, con, root, good) == []
+        broken = _register_broken_xlsx(tmp_path, good.source)
+        with pytest.raises(drift.Unreadable) as e:
+            drift.check_or_quarantine(pg, con, root, broken)
+        assert broken.path in str(e.value)
+        assert status(broken.path) == "quarantined"
+        assert pg.execute("SELECT by FROM ops.quarantine WHERE path = %s", (broken.path,)).fetchone() == ("platform",)
+        readable = pg.execute("SELECT source, zone, format, path, status FROM ops.file_registry "
+                              "WHERE source = %s AND status IN ('registered', 'compacted')", (good.source,)).fetchall()
+    view = duckdb.connect()
+    prepare(view)
+    register_bronze_views(view, root, readable)                     # builds: the broken file is left out
+    assert view.execute(f"SELECT count(*) FROM bronze_{good.source}").fetchone()[0] == 3
+
+
+def test_a_storage_error_does_not_quarantine_a_good_file(registry, tmp_path):
+    """Not reaching the storage says nothing about the file (DuckDB raises the same IOException for a
+    corrupt file and for a storage that is down): the file stays registered and the error is raised."""
+    import psycopg
+
+    from lakehouse import drift
+    from lakehouse.config import settings
+
+    con = duckdb.connect()
+    prepare(con)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
+        f = registry("fine")
+        with pytest.raises(duckdb.Error):
+            drift.check_or_quarantine(pg, con, str(tmp_path / "storage_that_is_down"), f)
+    assert status(f.path) == "registered"
+
+
 def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
     """A tenant's change never moves another zone's reference: drift is per (zone, source, format)."""
     import psycopg

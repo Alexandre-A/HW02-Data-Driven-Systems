@@ -72,6 +72,15 @@ def test_media_month_counts_public_mentions_and_pageviews(bronze_lake):
     assert row == (2, 3.0, 150)
 
 
+def test_media_month_builds_from_pageviews_alone(bronze_lake):
+    # no news yet: the pageviews part is the only one, so it must name the columns (found by bench E8)
+    bronze_lake.add("pageviews", [{"article": "Rui_Costa_Silva", "date": "20261101", "views": 100}], "csv")
+    con = gold_con(bronze_lake)
+    row = con.execute("SELECT mentions, avg_tone, pageviews FROM gold_fact_media_month "
+                      "WHERE figure_id = 'fig-01'").fetchone()
+    assert row == (0, None, 100)
+
+
 # ---------- the semantic view: one row per tenant, athlete and month, every source ----------
 
 @pytest.fixture

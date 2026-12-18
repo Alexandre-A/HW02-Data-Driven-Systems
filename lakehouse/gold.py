@@ -64,8 +64,9 @@ def _media_month(con, have: set[str]) -> list[str]:
                                article_id, tone, NULL::BIGINT AS views, _source_file
                         FROM silver_news_mentions WHERE figure_id IS NOT NULL""")
     if "silver_pageviews" in have:
+        # named columns: with no news yet this is the only part, and its names are the view's
         parts.append("""SELECT figure_id, CAST(date_trunc('month', view_date) AS DATE) AS month,
-                               NULL, NULL, views, _source_file
+                               NULL::VARCHAR AS article_id, NULL::DOUBLE AS tone, views, _source_file
                         FROM silver_pageviews WHERE figure_id IS NOT NULL""")
     if not parts:
         return []

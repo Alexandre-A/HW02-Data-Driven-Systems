@@ -79,6 +79,10 @@ def upload(user: User, credentials: tuple[str, str] | None, source: str, filenam
     changes, rescued = [], []
     if f is not None:                   # registered now by us (not already by the watcher)
         with ops.connect() as pg:       # the platform reads the file's columns, like the watcher
-            changes = drift.check(pg, bronze.duck(), f"s3://{settings.bucket}", f)
+            try:
+                changes = drift.check_or_quarantine(pg, bronze.duck(), f"s3://{settings.bucket}", f)
+            except drift.Unreadable as e:
+                raise UploadRefused("The file could not be read, so it was quarantined: it is kept but never "
+                                    "queried. Check the file and upload it again.") from e
             rescued = drift.type_changes(pg, key)
     return Uploaded(key, source, changes, rescued)

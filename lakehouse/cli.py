@@ -84,8 +84,11 @@ def watch() -> None:
         typer.echo(f"registered  {f.zone:<8} {f.source:<10} {f.path}")
         try:
             with lock, ops.connect() as pg:
-                changes = drift.check(pg, con, f"s3://{settings.bucket}", f)
-        except Exception as e:      # a file we can't read must not stop the watcher
+                changes = drift.check_or_quarantine(pg, con, f"s3://{settings.bucket}", f)
+        except drift.Unreadable as e:   # quarantined: left registered, it would break every view of its source
+            typer.echo(f"  QUARANTINED {e}")
+            return
+        except Exception as e:      # e.g. the storage is down: the file stays, the watcher goes on
             typer.echo(f"  drift check failed: {' '.join(str(e).split())[:200]}")
             return
         for change, column, old, new in changes:
@@ -343,14 +346,14 @@ def run(
             break
 
 
-bench_app = typer.Typer(no_args_is_help=True, help="Benchmarks E1-E7: numbers for the report (lakehouse/bench.py).")
+bench_app = typer.Typer(no_args_is_help=True, help="Benchmarks E1-E13 (no E9): numbers for the report (lakehouse/bench.py).")
 app.add_typer(bench_app, name="bench")
 
 
 @bench_app.command("run")
 def bench_run(
     only: list[str] = typer.Option(None, "--only", help="small_files, formats, raw_vs_delta, consistency, arrival, "
-                                                        "policy, drift (repeat --only for several). Default: all."),
+                                                        "policy, drift, layers, isolation, matching, concurrency, row_scale (repeat --only for several). Default: all."),
     quick: bool = typer.Option(False, "--quick", help="Smaller sizes and shorter runs, to check it works (~4 min)."),
     keep: bool = typer.Option(False, "--keep", help="Leave the benchmark's files and ops rows in place."),
 ) -> None:
