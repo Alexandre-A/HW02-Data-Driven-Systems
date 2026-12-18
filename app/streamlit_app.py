@@ -211,12 +211,15 @@ def dashboard_page(session) -> None:
         st.caption("One query, run like any on the Query page (your zones only, logged). The filters "
                    "and totals below work on its result; paste it on the Query page to explore further.")
         st.code(dashboard.QUERY, language="sql")
+    # rows of public data (KPI files the admin put in public/) have no tenant: show them as "public",
+    # which also keeps the tenant list sortable (NULL and text don't sort together)
+    df = df.assign(tenant_id=df["tenant_id"].fillna("public"))
     filters = st.columns(2)
     if session.user.tenant is None:
         tenant = filters[0].selectbox("Tenant", ["all"] + sorted(df["tenant_id"].unique()))
         if tenant != "all":
             df = df[df["tenant_id"] == tenant]
-    names = filters[1].multiselect("Athletes (up to 3)", sorted(df["name"].unique()),
+    names = filters[1].multiselect("Athletes (up to 3)", sorted(df["name"].dropna().unique()),
                                    default=dashboard.top(df, 3), max_selections=3)
     df = df[df["name"].isin(names)]
     h = dashboard.headline(df)
@@ -269,7 +272,9 @@ def schema_page(session) -> None:
     st.caption("Drift is checked when a file arrives, per zone: each tenant (and public) keeps its own "
                "reference schema. Added or removed columns are accepted; a column sent with another type keeps "
                "its type, and the values that don't fit are kept as they came in `_rescued_data`, where silver "
-               "reads them back. No file waits for a decision; the admin can still quarantine one (`lake drift reject`).")
+               "reads them back. No file waits for a decision. A file that can't be read at all (a truncated "
+               "spreadsheet, say) is quarantined on arrival, so it can't break its source's views; the admin can "
+               "also quarantine one by hand (`lake drift reject`).")
     user = session.user
     if user.tenant is not None:
         st.caption(f"You see the changes of your own zone ({user.tenant}).")
@@ -288,7 +293,7 @@ def schema_page(session) -> None:
                         f"· zone **{m['zone']}** ({schema_review.reaches(m['zone'])}) · "
                         f"confidence {m['confidence']:.0%} · first in {m['file']}")
             st.caption("Views it would fill: " + " → ".join(schema_review.affected(m["source"])))
-            left, right, _ = st.columns([1, 1, 8], gap="small")
+            left, right, _ = st.columns([1, 2, 6], gap="small")
             if left.button("Accept", key=f"accept-{key}", type="primary"):
                 matching.decide(user, m["zone"], m["source"], m["from_name"], m["to_name"], True, m["confidence"])
                 st.toast(f"{m['zone']}: {m['from_name']} now reads as {m['to_name']}")

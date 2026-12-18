@@ -1,7 +1,7 @@
 """Reference data shared by the data generator and silver: the athletes, their aliases and sponsors.
 
-The lists still live in datagen/generate.py (P1). They move here once both agree (CONTRACT.md,
-"athlete aliases"); until then this module is the one place the rest of lakehouse/ imports them from.
+The lists live in datagen/generate.py; this module is the one place the rest of lakehouse/ imports
+them from.
 """
 from datagen.generate import FIGURES, SPONSORS
 

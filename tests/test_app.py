@@ -112,3 +112,11 @@ def test_admin_has_a_schema_changes_page(app):
     assert any("History" in s.value for s in app.subheader)
     assert any("Suggested renames" in s.value for s in app.subheader)
     assert any("Missing columns" in s.value for s in app.subheader)
+
+
+def test_admin_opens_every_page(app):
+    # the dashboard once crashed sorting tenants when public KPI rows (tenant NULL) were in gold_overview
+    _sign_in(app, "admin", os.environ["RUSTFS_ROOT_USER"], os.environ["RUSTFS_ROOT_PASSWORD"])
+    for page in app.sidebar.radio[0].options:
+        app.sidebar.radio[0].set_value(page).run()
+        assert not app.exception, f"{page}: {app.exception[0].value if app.exception else ''}"
