@@ -110,3 +110,5 @@ def test_admin_has_a_schema_changes_page(app):
     assert not app.exception and not app.error
     assert any("Pending" in s.value for s in app.subheader)
     assert any("History" in s.value for s in app.subheader)
+    assert any("Suggested renames" in s.value for s in app.subheader)
+    assert any("Missing columns" in s.value for s in app.subheader)

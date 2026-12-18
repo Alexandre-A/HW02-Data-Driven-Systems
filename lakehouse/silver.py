@@ -10,6 +10,8 @@ Silver never filters tenants: it only sees the bronze views the connection was g
 so it cannot see more than they do. Every view keeps the provenance columns
 (_source_file, arrival_date, tenant_id, visibility).
 """
+import contextvars
+
 import duckdb
 
 from lakehouse import reference
@@ -40,6 +42,26 @@ SYNONYMS = {
     },
 }
 
+# The columns each builder reads: silver column -> names it accepts (as in the builders' _pick calls).
+# A file that drops one of these, with nothing to replace it, leaves that silver column empty: the
+# owner is asked which new column it is (lakehouse/matching.py, unmatched). Contracts are PDF text.
+NEEDS = {
+    "kpis": SYNONYMS["kpis"],
+    "news": {"article_id": ["id"], "title": ["title"], "outlet": ["outlet", "source_name"],
+             "published_at": ["published", "published_at"], "tone": ["tone"], "persons": ["persons"]},
+    "pageviews": {"article": ["article", "page", "title"], "view_date": ["date", "timestamp"],
+                  "views": ["views", "pageviews"]},
+}
+
+
+def needed(source: str, column: str) -> str | None:
+    """The silver column `column` feeds for `source`, or None if silver does not read it."""
+    for canonical, names in NEEDS.get(source, {}).items():
+        if column.lower() in names:
+            return canonical
+    return None
+
+
 # "Field: value" lines of a contract PDF -> silver column
 CONTRACT_FIELDS = {
     "sponsor": "Sponsor", "athlete": "Athlete", "signed": "Signed", "start_date": "Start date",
@@ -66,9 +88,24 @@ def _columns(con, view: str) -> dict[str, str]:
     return {r[0].lower(): (r[0], r[1]) for r in con.execute(f"DESCRIBE {view}").fetchall()}
 
 
+# Renames an admin accepted (ops.column_mappings), for the source being built: lower-case old name ->
+# [(new column, zone)]. Set by register_silver_views around each builder.
+_RENAMES: contextvars.ContextVar[dict] = contextvars.ContextVar("renames", default={})
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _pick(cols: dict, names: list[str], cast: str | None = None) -> str:
-    """COALESCE of the columns among `names` that exist (NULL if none), optionally TRY_CAST."""
-    present = [f'"{cols[n][0]}"' for n in names if n in cols]
+    """COALESCE of the columns among `names` that exist (NULL if none), optionally TRY_CAST. A column
+    an admin accepted as a rename of one of `names` counts too, but only for rows of its zone."""
+    present = [_quote(cols[n][0]) for n in names if n in cols]
+    renames = _RENAMES.get()
+    for new, zone in [r for n in names for r in renames.get(n, [])]:
+        if new.lower() in cols:
+            z = zone.replace("'", "''")
+            present.append(f"(CASE WHEN coalesce(tenant_id, 'public') = '{z}' THEN {_quote(cols[new.lower()][0])} END)")
     expr = present[0] if len(present) == 1 else f"COALESCE({', '.join(present)})" if present else "NULL"
     if cast and present:
         expr = f"TRY_CAST({expr} AS {cast})" if len(present) == 1 else \
@@ -216,14 +253,23 @@ RAW_NAME = {"silver_news_mentions": "raw_name", "silver_pageviews": "article", "
             "silver_contracts": "athlete"}
 
 
-def register_silver_views(con: duckdb.DuckDBPyConnection) -> list[str]:
+def register_silver_views(con: duckdb.DuckDBPyConnection, mappings: list[tuple] | None = None) -> list[str]:
     """Create the reference tables and one silver view per bronze source present in `con`.
-    Returns the names created. Safe to call again after the bronze views change."""
+    `mappings`: accepted renames (zone, source, new name, old name), from ops.column_mappings; give
+    only the zones the connection may see. Returns the names created. Safe to call again."""
     _register_reference(con)
     created = ["dim_figure", "dim_figure_alias"]
     for source in sorted(_bronze_views(con)):
         if source in BUILDERS:
-            created += BUILDERS[source](con)
+            renames: dict[str, list] = {}
+            for zone, src, new, old in mappings or []:
+                if src == source and old:
+                    renames.setdefault(old.lower(), []).append((new, zone))
+            token = _RENAMES.set(renames)
+            try:
+                created += BUILDERS[source](con)
+            finally:
+                _RENAMES.reset(token)
     parts = [f"SELECT DISTINCT '{DEPENDS[v][0]}' AS source, {col} AS raw_name, tenant_id, _source_file "
              f"FROM {v} WHERE figure_id IS NULL AND {col} IS NOT NULL"
              for v, col in RAW_NAME.items() if v in created]

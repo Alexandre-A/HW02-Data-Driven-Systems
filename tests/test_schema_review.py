@@ -31,8 +31,8 @@ def test_who_a_zone_reaches():
     assert schema_review.reaches("nike") == "nike only"
 
 
-def test_only_the_admin_reviews():
-    for call in (lambda: schema_review.pending(NIKE), lambda: schema_review.history(NIKE),
+def test_only_the_admin_decides_type_changes():
+    for call in (lambda: schema_review.pending(NIKE),
                  lambda: schema_review.confirm(NIKE, "x.csv"), lambda: schema_review.reject(NIKE, "x.csv")):
         with pytest.raises(PermissionError):
             call()
@@ -89,3 +89,11 @@ def test_confirm_and_reject_record_the_admin(drifted, pg_admin):
     rows = {(h["file"], h["state"], h["resolved_by"]) for h in schema_review.history(ADMIN, limit=500)
             if h["source"] == source and h["change"] == "type"}
     assert rows == {("typed.csv", "confirmed", "admin"), ("typed2.csv", "rejected", "admin")}
+
+
+@pytest.mark.integration
+def test_a_tenant_sees_only_its_own_zones_drift_history(drifted):
+    source, files, _ = drifted
+    assert {h["zone"] for h in schema_review.history(NIKE, limit=5000)} <= {"nike"}
+    assert any(h["path"] == files["typed"] for h in schema_review.history(NIKE, limit=5000))
+    assert not any(h["source"] == source for h in schema_review.history(User("bea", "adidas", "analyst"), limit=5000))

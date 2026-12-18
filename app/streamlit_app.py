@@ -10,7 +10,7 @@ import duckdb
 import pandas as pd
 import streamlit as st
 
-from lakehouse import activity, catalog, dashboard, login, schema_review, upload
+from lakehouse import activity, catalog, dashboard, login, matching, schema_review, upload
 from lakehouse.access import QueryRefused
 
 st.set_page_config(page_title="Lakehouse", layout="wide")
@@ -228,9 +228,19 @@ def schema_page(session) -> None:
                "reference schema. Added or removed columns are accepted on their own; a column that "
                "changes type holds the file out of every view until you decide.")
     user = session.user
+    if user.tenant is not None:
+        st.caption(f"You see and decide the changes of your own zone ({user.tenant}). Type changes are "
+                   "decided by the admin.")
     st.subheader("Pending")
-    waiting = schema_review.pending(user)
-    if not waiting:
+    if user.tenant is not None:
+        mine = sorted({h["file"] for h in schema_review.history(user) if h["state"] == "pending"})
+        if mine:
+            st.warning("Waiting for the admin (out of every view until then):\n\n"
+                       + "\n".join(f"- {f}" for f in mine))
+        else:
+            st.success("Nothing of yours waits for a decision.")
+    waiting = schema_review.pending(user) if user.tenant is None else []
+    if user.tenant is None and not waiting:
         st.success("Nothing waits for a decision.")
     for p in waiting:
         name = p["path"].rsplit("/", 1)[-1]
@@ -248,6 +258,57 @@ def schema_page(session) -> None:
                 schema_review.reject(user, p["path"])
                 st.toast(f"{name}: rejected, kept in raw/ but never read")
                 st.rerun()
+    st.subheader("Suggested renames")
+    st.caption("A file that drops one column and adds another of the same type with a similar name "
+               "probably renamed it. Drift accepts both on their own, so until it is decided, that column "
+               "is empty in silver for the file. The zone's owner decides (the admin for public data); "
+               "accepting applies to that zone only.")
+    suggested = matching.suggestions(user)
+    if not suggested:
+        st.caption("No rename to decide.")
+    for m in suggested:
+        key = f"{m['zone']}-{m['source']}-{m['from_name']}-{m['path']}"
+        with st.container(border=True):
+            st.markdown(f"**`{m['from_name']}`** is **`{m['to_name']}`** renamed? · {m['source']} / {m['format']} "
+                        f"· zone **{m['zone']}** ({schema_review.reaches(m['zone'])}) · "
+                        f"confidence {m['confidence']:.0%} · first in {m['file']}")
+            st.caption("Views it would fill: " + " → ".join(schema_review.affected(m["source"])))
+            left, right, _ = st.columns([1, 1, 8], gap="small")
+            if left.button("Accept", key=f"accept-{key}", type="primary"):
+                matching.decide(user, m["zone"], m["source"], m["from_name"], m["to_name"], True, m["confidence"])
+                st.toast(f"{m['zone']}: {m['from_name']} now reads as {m['to_name']}")
+                st.rerun()
+            if right.button("Not a rename", key=f"no-{key}"):
+                matching.decide(user, m["zone"], m["source"], m["from_name"], m["to_name"], False, m["confidence"])
+                st.rerun()
+    st.subheader("Missing columns")
+    st.caption("A file dropped a column silver reads, and no new column looks like it (e.g. `Impressions` "
+               "now sent as `Views`). Until it is decided, that silver column is empty for the file.")
+    missing = matching.unmatched(user)
+    if not missing:
+        st.caption("No missing column to decide.")
+    for m in missing:
+        key = f"{m['path']}-{m['missing']}"
+        with st.container(border=True):
+            st.markdown(f"**`{m['missing']}`** (silver `{m['becomes']}`) is gone in **{m['file']}** · "
+                        f"{m['source']} / {m['format']} · zone **{m['zone']}** ({schema_review.reaches(m['zone'])})")
+            none = "None: it is really gone"
+            options = [f"{c} ({t})" for c, t in m["candidates"]] + [none]
+            choice = st.selectbox("Which new column is it?", options, key=f"pick-{key}")
+            if st.button("Save", key=f"save-{key}", type="primary"):
+                if choice == none:
+                    matching.dismiss(user, m["zone"], m["source"], m["missing"])
+                else:
+                    column = m["candidates"][options.index(choice)][0]
+                    matching.decide(user, m["zone"], m["source"], column, m["missing"], True)
+                    st.toast(f"{m['zone']}: {column} now reads as {m['missing']}")
+                st.rerun()
+
+    decided = matching.history(user)
+    if decided:
+        with st.expander(f"Decided renames ({len(decided)})"):
+            st.dataframe(pd.DataFrame(decided), hide_index=True, use_container_width=True)
+
     st.subheader("History")
     rows = schema_review.history(user)
     if rows:
@@ -258,7 +319,7 @@ def schema_page(session) -> None:
 
 PAGES = {"Query": query_page, "Dashboard": dashboard_page, "Catalog": catalog_page, "Upload": upload_page,
          "Activity": activity_page, "Schema changes": schema_page}
-ADMIN_PAGES = {"Activity", "Schema changes"}
+ADMIN_PAGES = {"Activity"}
 
 
 def main() -> None:

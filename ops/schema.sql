@@ -89,5 +89,19 @@ ALTER TABLE ops.schema_changes DROP CONSTRAINT IF EXISTS schema_changes_path_fke
 ALTER TABLE ops.schema_changes ADD CONSTRAINT schema_changes_path_fkey
     FOREIGN KEY (path) REFERENCES ops.file_registry (path) ON DELETE CASCADE;
 
+-- Renames the admin decided (lakehouse/matching.py), per zone, as CONTRACT.md names it: a file's
+-- column `from_name` is the source's old `to_name`; silver reads it as such for that zone's rows.
+-- to_name NULL: the admin said it is not a rename (not suggested again).
+CREATE TABLE IF NOT EXISTS ops.column_mappings (
+    zone        TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    from_name   TEXT NOT NULL,
+    to_name     TEXT,
+    confidence  DOUBLE PRECISION,
+    decided_by  TEXT NOT NULL,
+    decided_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (zone, source, from_name)
+);
+
 -- Identity is the storage key (see lakehouse/tenants.py): no users table.
 DROP TABLE IF EXISTS ops.users;

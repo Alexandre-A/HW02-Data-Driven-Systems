@@ -106,18 +106,24 @@ class Session:
     user: User
     con: duckdb.DuckDBPyConnection
     built: dict = field(default_factory=dict)
+    renames: list | None = None          # the accepted renames silver was last built with
 
     def _refresh(self, sources: list[str] | None) -> None:
-        """Rebuild the bronze views whose files changed, and silver and gold on top if any did."""
+        """Rebuild the bronze views whose files changed, and silver and gold on top if any did or if
+        the accepted renames of the user's zones changed (ops.column_mappings)."""
+        from lakehouse import matching          # imports access: not at module level
+
         if sources is None:
             with ops.connect() as pg:
                 sources = [r[0] for r in pg.execute("SELECT DISTINCT source FROM ops.file_registry")]
         before = dict(self.built)
         if sources:
             self.built = bronze.refresh(self.con, sources, self.built, zones=zones_for(self.user))
-        if self.built != before or not before:
-            silver.register_silver_views(self.con)
+        renames = matching.mappings(zones_for(self.user))
+        if self.built != before or not before or renames != self.renames:
+            silver.register_silver_views(self.con, mappings=renames)
             gold.register_gold_views(self.con)
+            self.renames = renames
 
     def refresh(self) -> None:
         """Pick up files registered since the session opened (every source), e.g. for the catalog."""

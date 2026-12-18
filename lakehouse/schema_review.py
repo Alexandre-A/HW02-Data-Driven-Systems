@@ -7,7 +7,8 @@ change, and the decision.
   dependency lists the lineage graph uses. Source level: every view that reads the source.
 - confirm / reject: P1's drift.confirm / drift.reject, recorded with the admin's name.
 
-Admin only, like the activity log.
+Pending files and their decision are the admin's (until a confirmed type change keeps the canonical
+type: see the plan's postponed value fix). The history is shown to a tenant for its own zone only.
 """
 from lakehouse import bronze, drift, gold, ops, silver
 from lakehouse.access import User
@@ -58,8 +59,11 @@ def pending(user: User) -> list[dict]:
 
 
 def history(user: User, limit: int = 200) -> list[dict]:
-    """Every schema change, newest first: added / removed (accepted on arrival) and type (decided)."""
-    admin_only(user)
+    """Every schema change, newest first: added / removed (accepted on arrival) and type (decided).
+    A tenant gets its own zone's only; the admin every zone."""
+    zone = None if user.tenant is None and user.role == "admin" else user.tenant
+    if zone is None and not (user.tenant is None and user.role == "admin"):
+        raise PermissionError("only the admin or a tenant sees schema changes")
     return _rows("""
         SELECT c.ts, r.zone, c.source, c.format, c.change, c.column_name AS column, c.old_type, c.new_type,
                regexp_replace(c.path, '^.*/', '') AS file,
@@ -67,7 +71,8 @@ def history(user: User, limit: int = 200) -> list[dict]:
                     WHEN c.change = 'type' THEN coalesce(c.resolution, '') ELSE 'accepted' END AS state,
                c.resolved_by, c.resolved_at, c.path
         FROM ops.schema_changes c JOIN ops.file_registry r USING (path)
-        ORDER BY c.id DESC LIMIT %s""", (limit,))
+        WHERE %s::text IS NULL OR r.zone = %s
+        ORDER BY c.id DESC LIMIT %s""", (zone, zone, limit))
 
 
 def confirm(user: User, path: str, root: str | None = None) -> str:

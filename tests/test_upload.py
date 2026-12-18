@@ -62,16 +62,26 @@ def nike(pg_admin):
     except Exception:
         pytest.skip("RustFS is not running")
     ops.apply_schema()
+    # the tests' drift checks must not depend on (or change) the lake's own reference schemas for
+    # nike's kpis: set them aside, put them back afterwards
+    kept = pg_admin.execute("SELECT zone, source, format, version, columns::text, first_file, seen_at "
+                            "FROM ops.schemas WHERE zone = 'nike' AND source = 'kpis'").fetchall()
+    pg_admin.execute("DELETE FROM ops.schemas WHERE zone = 'nike' AND source = 'kpis'")
     key = tenants.add_tenant("nike") or tenants.rotate_key("nike")
     time.sleep(1)
     session = access.connect(NIKE, credentials=key)
     uploaded = []
-    yield session, key, uploaded
-    session.close()
-    pg_admin.execute("DELETE FROM ops.file_registry WHERE path = ANY(%s)", (uploaded,))
-    pg_admin.execute("DELETE FROM ops.schemas WHERE first_file = ANY(%s)", (uploaded,))   # schemas they set
-    for k in uploaded:
-        storage.s3_client().delete_object(Bucket=storage.settings.bucket, Key=k)
+    try:
+        yield session, key, uploaded
+    finally:
+        session.close()
+        pg_admin.execute("DELETE FROM ops.file_registry WHERE path = ANY(%s)", (uploaded,))
+        pg_admin.execute("DELETE FROM ops.schemas WHERE zone = 'nike' AND source = 'kpis'")
+        for row in kept:
+            pg_admin.execute("INSERT INTO ops.schemas (zone, source, format, version, columns, first_file, seen_at) "
+                             "VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)", row)
+        for k in uploaded:
+            storage.s3_client().delete_object(Bucket=storage.settings.bucket, Key=k)
 
 
 @pytest.mark.integration

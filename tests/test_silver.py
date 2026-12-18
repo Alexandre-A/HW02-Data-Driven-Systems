@@ -134,6 +134,24 @@ def test_kpis_latest_report_wins(bronze_lake):
     assert con.execute("SELECT impressions FROM silver_kpis").fetchall() == [(9,)]
 
 
+def test_an_accepted_rename_applies_only_to_its_zone(bronze_lake):
+    """`Impressions` renamed `Imps` by both brands; only nike's rename was accepted (ops.column_mappings)."""
+    renamed = {("Imps" if k == "Impressions" else k): v for k, v in KPI.items()}
+    bronze_lake.add("kpis", [renamed], "xlsx", tenant="nike")
+    bronze_lake.add("kpis", [renamed | {"Athlete": "Tiago Ferraz"}], "xlsx", tenant="adidas")
+    con = bronze_lake.bronze()
+    silver.register_silver_views(con, mappings=[("nike", "kpis", "Imps", "Impressions")])
+    rows = dict(con.execute("SELECT tenant_id, impressions FROM silver_kpis").fetchall())
+    assert rows == {"nike": 5_000_000, "adidas": None}
+
+
+def test_without_mappings_a_renamed_column_is_empty(bronze_lake):
+    bronze_lake.add("kpis", [{("Imps" if k == "Impressions" else k): v for k, v in KPI.items()}], "xlsx",
+                    tenant="nike")
+    con = silver_con(bronze_lake)
+    assert con.execute("SELECT impressions FROM silver_kpis").fetchall() == [(None,)]
+
+
 # ---------- contracts ----------
 
 def test_contracts_one_row_per_contract_with_typed_fields(bronze_lake):
