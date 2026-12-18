@@ -353,7 +353,7 @@ app.add_typer(bench_app, name="bench")
 @bench_app.command("run")
 def bench_run(
     only: list[str] = typer.Option(None, "--only", help="small_files, formats, raw_vs_delta, consistency, arrival, "
-                                                        "policy, drift, layers, isolation, matching, concurrency, row_scale (repeat --only for several). Default: all."),
+                                                        "policy, drift, layers, isolation, matching, concurrency, row_scale, tenant_scale (repeat --only for several). Default: all."),
     quick: bool = typer.Option(False, "--quick", help="Smaller sizes and shorter runs, to check it works (~4 min)."),
     keep: bool = typer.Option(False, "--keep", help="Leave the benchmark's files and ops rows in place."),
 ) -> None:

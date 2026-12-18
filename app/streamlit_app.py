@@ -54,8 +54,13 @@ def sign_in() -> None:
 
 
 def sign_out() -> None:
-    st.session_state.pop("credentials", None)
-    st.session_state.pop("session").close()
+    """Close the session (leases, DuckDB, the key and CRM connections in it) and forget everything this
+    browser session kept: the keys, and the widgets' state (SQL typed, filters), so the next person to
+    sign in here starts clean."""
+    session = st.session_state.get("session")
+    st.session_state.clear()
+    if session is not None:
+        session.close()
     st.rerun()
 
 

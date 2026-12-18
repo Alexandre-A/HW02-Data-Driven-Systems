@@ -3,12 +3,14 @@
 Medians with the interquartile range (error bars: 25th to 75th percentile) unless a chart says otherwise.
 """
 import csv
+import os
 import statistics
 from pathlib import Path
 
-RESULTS = Path("bench/results")
-FORMATS = ("jsonl", "csv", "parquet", "pdf", "xlsx")
-VARIANTS = (("s3_range", "S3, range requests"), ("s3_whole", "S3, one GET per file"), ("local", "local disk"))
+RESULTS = Path(os.getenv("BENCH_RESULTS", "bench/results"))   # as in bench.py
+FORMATS = ("jsonl", "csv", "parquet", "avro", "orc", "xml", "pdf", "xlsx")
+VARIANTS = (("s3_range", "S3, range requests"), ("s3_whole", "S3, one GET per file"), ("local", "local disk"),
+            ("compacted", "S3, compacted (Delta)"))
 
 
 def latest() -> Path:
@@ -26,6 +28,11 @@ def load(path: Path) -> list[dict]:
 def pick(rows, scenario, metric, variant=None, step=None) -> list[dict]:
     return [r for r in rows if r["scenario"] == scenario and r["metric"] == metric
             and (variant is None or r["variant"] == variant) and (step is None or r["step"] == str(step))]
+
+
+def reps(rows) -> list[str]:
+    """The repetitions present, in order ('' for a run that had none)."""
+    return list(dict.fromkeys(r["rep"] for r in rows))
 
 
 def vals(rows) -> list[float]:
@@ -109,11 +116,12 @@ def charts(rows: list[dict], out: Path) -> list[str]:
     fmts = [f for f in FORMATS if pick(rows, "formats", "ms_per_file", f"{f}:local")]
     if fmts:
         fig, ax = plt.subplots(figsize=(9, 4))
-        width = .27
-        for k, (variant, label) in enumerate(VARIANTS):
+        shown = [(v, l) for v, l in VARIANTS if all(pick(rows, "formats", "total_ms", f"{f}:{v}") for f in fmts)]
+        width = .8 / len(shown)
+        for k, (variant, label) in enumerate(shown):
             m, e = err([pick(rows, "formats", "total_ms", f"{f}:{variant}") for f in fmts])
             n = [int(pick(rows, "formats", "total_ms", f"{f}:{variant}")[0]["step"]) for f in fmts]
-            ax.bar([i + (k - 1) * width for i in range(len(fmts))], [mm / nn for mm, nn in zip(m, n)], width,
+            ax.bar([i + (k - (len(shown) - 1) / 2) * width for i in range(len(fmts))], [mm / nn for mm, nn in zip(m, n)], width,
                    yerr=[[x / nn for x, nn in zip(e[0], n)], [x / nn for x, nn in zip(e[1], n)]], capsize=2, label=label)
         ax.set(xticks=range(len(fmts)), xticklabels=fmts, yscale="log", ylabel="ms per file (median, IQR)",
                title="E2 · Reading cost per file, by format and by where the bytes come from")
@@ -183,12 +191,15 @@ def charts(rows: list[dict], out: Path) -> list[str]:
     hot = pick(rows, "policy", "hot_query_ms")
     if hot:
         fig, ax = plt.subplots(figsize=(8, 3.8))
-        ax.plot([float(r["step"]) for r in hot], vals(hot), "-o", ms=3, label="hot partition: a query every 2 s")
+        for rep in reps(hot):
+            mine = [r for r in hot if r["rep"] == rep]
+            ax.plot([float(r["step"]) for r in mine], vals(mine), "-o", ms=3,
+                    label=f"hot partition, run {int(rep) + 1 if rep else 1}: a query every 2 s")
         on = pick(rows, "policy", "middleware_on_at_s")
         if on:
             ax.axvspan(0, float(on[0]["value"]), color="grey", alpha=.1, label="middleware off")
         for r in pick(rows, "policy", "compacted"):
-            ax.axvline(float(r["step"]), color="green", ls="--", label=f"compacted {r['variant']}")
+            ax.axvline(float(r["step"]), color="green", ls="--", lw=.8)
         left = {r["variant"]: int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left")}
         ax.set(yscale="log", xlabel="s", ylabel="query ms", title="E6 · Policy: the queried partition is compacted, the other is not")
         ax.text(.99, .04, f"raw files left at the end: hot {left.get('hot', '?')}, cold {left.get('cold', '?')}",
@@ -231,9 +242,16 @@ def findings(rows: list[dict]) -> list[str]:
         out.append(f"E5: a file is registered {ms(statistics.median(reg))} after its upload (p95 {ms(p95(reg))}).")
     if pick(rows, "policy", "raw_files_left"):
         left = {r["variant"]: int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left")}
-        hot = vals(pick(rows, "policy", "hot_query_ms"))
-        out.append(f"E6: the policy compacted the queried partition (raw files left {left.get('hot')}) and not the "
-                   f"unqueried one ({left.get('cold')}); hot queries went from {ms(max(hot[:3]))} to {ms(hot[-1])}.")
+        hot = pick(rows, "policy", "hot_query_ms")
+        runs = [vals([r for r in hot if r["rep"] == rep]) for rep in reps(hot)]
+        before = [statistics.median(v[:3]) for v in runs if v]
+        after = [statistics.median(v[-3:]) for v in runs if v]
+        hot_left = [int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left", "hot")]
+        cold_left = [int(float(r["value"])) for r in pick(rows, "policy", "raw_files_left", "cold")]
+        out.append(f"E6 ({len(runs)} runs): the policy compacted the queried partition in every run (raw files left "
+                   f"{', '.join(map(str, hot_left))}) and never the unqueried one ({', '.join(map(str, cold_left))}); "
+                   f"hot queries went from {', '.join(ms(b) for b in before)} to {', '.join(ms(a) for a in after)} "
+                   "(median of the first and last 3 queries of each run).")
     ok = pick(rows, "drift", "decision_ok")
     if ok:
         comp = pick(rows, "drift", "compacted_rows_ok")
@@ -275,6 +293,12 @@ def findings(rows: list[dict]) -> list[str]:
         a_, b_ = (med(pick(rows, "row_scale", "count_total_ms", "raw", s_)) for s_ in (rs[0], rs[-1]))
         out.append(f"E13: in the same 100 files, {rs[-1] // rs[0]}× the rows ({rs[0]:,} → {rs[-1]:,}) make count(*) "
                    f"{b_ / a_:.1f}× slower ({ms(a_)} → {ms(b_)}): volume costs far less than the number of files (E1).")
+    lv = sorted({int(r["step"]) for r in pick(rows, "tenant_scale", "connect_ms", "admin")})
+    if len(lv) >= 2:
+        t0, t1, a0, a1 = (med(pick(rows, "tenant_scale", "connect_ms", v, n)) for v, n in
+                          (("tenant", lv[0]), ("tenant", lv[-1]), ("admin", lv[0]), ("admin", lv[-1])))
+        out.append(f"E14: the same files over {lv[0]} → {lv[-1]} tenants: a tenant's session opens in {ms(t0)} → "
+                   f"{ms(t1)}, the admin's (every zone) in {ms(a0)} → {ms(a1)}.")
     return out
 
 
@@ -306,11 +330,13 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
     fmts = [f for f in FORMATS if pick(rows, "formats", "ms_per_file", f"{f}:local")]
     if fmts:
         lines += ["## E2 · Formats\n", "Per file: view build + a query reading every value. Same files on S3 and on local disk.\n",
-                  "| format | files | S3, range requests | S3, one GET per file | local disk | drift check |",
-                  "|---|---:|---:|---:|---:|---:|"]
+                  "| format | files | " + " | ".join(l for _, l in VARIANTS) + " | drift check |",
+                  "|---|---:|" + "---:|" * (len(VARIANTS) + 1)]
         for f in fmts:
             n = pick(rows, "formats", "ms_per_file", f"{f}:local")[0]["step"]
-            lines.append(f"| {f} | {n} | " + " | ".join(ms(med(pick(rows, "formats", "ms_per_file", f"{f}:{v}"))) for v, _ in VARIANTS)
+            cell = lambda v: ms(med(pick(rows, "formats", "ms_per_file", f"{f}:{v}"))) \
+                if pick(rows, "formats", "ms_per_file", f"{f}:{v}") else "–"
+            lines.append(f"| {f} | {n} | " + " | ".join(cell(v) for v, _ in VARIANTS)
                          + f" | {ms(med(pick(rows, 'formats', 'drift_check_ms', f)))} |")
         lines.append("")
     if pick(rows, "raw_vs_delta", "count_total_ms", "raw"):
@@ -361,14 +387,19 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
             lines.append(f"| upload → visible | {ms(statistics.median(vis))} | {ms(p95(vis))} | {ms(max(vis))} |")
         lines.append("")
     if pick(rows, "policy", "hot_query_ms"):
-        lines += ["## E6 · Policy: hot vs cold\n", "| partition | first decision once on | raw files left | count(*) at the end |",
-                  "|---|---|---:|---:|"]
-        for name in ("hot", "cold"):
-            d = pick(rows, "policy", "decision", name)
-            lines.append(f"| {name} | {d[0]['note'] if d else '–'} | {med(pick(rows, 'policy', 'raw_files_left', name)):.0f} | "
-                         f"{ms(med(pick(rows, 'policy', 'final_count_ms', name)))} |")
+        lines += ["## E6 · Policy: hot vs cold\n", "| run | partition | first decision once on | raw files left | count(*) at the end |",
+                  "|---:|---|---|---:|---:|"]
+        for rep in reps(pick(rows, "policy", "raw_files_left")):
+            for name in ("hot", "cold"):
+                d = [r for r in pick(rows, "policy", "decision", name) if r["rep"] == rep]
+                left = [r for r in pick(rows, "policy", "raw_files_left", name) if r["rep"] == rep]
+                final = [r for r in pick(rows, "policy", "final_count_ms", name) if r["rep"] == rep]
+                lines.append(f"| {int(rep) + 1 if rep else 1} | {name} | {d[0]['note'] if d else '–'} | "
+                             f"{med(left):.0f} | {ms(med(final))} |")
+        first = reps(pick(rows, "policy", "threshold"))[:1]
         lines.append("\nThresholds (lowered for a short run): "
-                     + ", ".join(f"{r['variant']}={r['value']}" for r in pick(rows, "policy", "threshold")) + ".\n")
+                     + ", ".join(f"{r['variant']}={r['value']}" for r in pick(rows, "policy", "threshold")
+                                 if r["rep"] in first) + ".\n")
     if pick(rows, "drift", "decision_ok"):
         lines += ["## E7 · Schema drift\n", "Every file goes straight in; a column sent with another type keeps its "
                   "type and the values that don't fit are rescued (`_rescued_data`).\n",
@@ -402,13 +433,24 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
         lines += ["## E10 · Isolation\n",
                   f"Two tenants, {med(pick(rows, 'isolation', 'files')):,.0f} KPI files each and their own CRM budgets, "
                   "through the access layer (`access.connect`): the tenant's RustFS key, its CRM role (row-level "
-                  "security), a locked session. *engine* = the same views and query with no access layer.\n",
-                  "| session | open (views, CRM, lock) | lake query (silver) | federated query (gold + CRM) |",
-                  "|---|---:|---:|---:|"]
+                  "security), a locked session. *engine* = the same views over the same zones as the tenant "
+                  "(public + A), with the admin key, no CRM and no lock: the same work minus isolation.\n",
+                  "| session | open | lake query (as a user: check, refresh, query, log) | the query alone | "
+                  "federated query (gold + CRM) |", "|---|---:|---:|---:|---:|"]
         for v in ("engine", "tenant", "admin"):
             fed = pick(rows, "isolation", "query_ms", v, "federated")
+            lake = pick(rows, "isolation", "query_ms", v, "lake")
+            exe = pick(rows, "isolation", "query_ms", v, "lake_exec")
             lines.append(f"| {v} | {ms(med(pick(rows, 'isolation', 'connect_ms', v)))} | "
-                         f"{ms(med(pick(rows, 'isolation', 'query_ms', v, 'lake')))} | {ms(med(fed)) if fed else '–'} |")
+                         f"{ms(med(lake)) if lake else '–'} | {ms(med(exe)) if exe else '–'} | "
+                         f"{ms(med(fed)) if fed else '–'} |")
+        if pick(rows, "isolation", "connect_step_ms"):
+            names = list(dict.fromkeys(r["step"] for r in pick(rows, "isolation", "connect_step_ms")))
+            lines += ["", "Opening a session, step by step (median ms):\n",
+                      "| session | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)]
+            for v in ("engine", "tenant", "admin"):
+                cells = [pick(rows, "isolation", "connect_step_ms", v, n) for n in names]
+                lines.append(f"| {v} | " + " | ".join(ms(med(c)) if c else "–" for c in cells) + " |")
         lines += ["", "Probes as tenant A (each must return only A's data, or be refused):\n",
                   "| probe | held | what came back |", "|---|:-:|---|"]
         for r in pick(rows, "isolation", "probe_held"):
@@ -429,6 +471,21 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
             t = r["step"]
             rec, fa = (pick(rows, "matching", k, "sweep", t) for k in ("recall", "false_alarms"))
             lines.append(f"| {float(t):.2f} | {float(r['value']):.2f} | {float(rec[0]['value']):.2f} | {fa[0]['value']} |")
+        if pick(rows, "matching", "f1"):
+            chosen = pick(rows, "matching", "f1", "tune:chosen")[0]["step"]
+            in_use = pick(rows, "matching", "f1", "tune:in_use")[0]["step"]
+            lines += ["", f"Threshold chosen on one half of the cases (best F1, the higher on a tie): {float(chosen):.2f}; "
+                      f"in use: {float(in_use):.2f}. Reported on the other half, which played no part in choosing it:\n",
+                      "| half | threshold | cases | renames | precision | recall | F1 | false alarms |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|"]
+            for half in ("tune", "test"):
+                for label in ("chosen", "in_use"):
+                    v = {k: pick(rows, "matching", k, f"{half}:{label}")[0] for k in
+                         ("cases", "renames", "precision", "recall", "f1", "false_alarms")}
+                    lines.append(f"| {half} | {float(v['f1']['step']):.2f} ({label.replace('_', ' ')}) | "
+                                 f"{float(v['cases']['value']):.0f} | {float(v['renames']['value']):.0f} | "
+                                 f"{float(v['precision']['value']):.2f} | {float(v['recall']['value']):.2f} | "
+                                 f"{float(v['f1']['value']):.2f} | {float(v['false_alarms']['value']):.0f} |")
         wrong = [r for r in pick(rows, "matching", "case") if r["value"] == "0"]
         lines += ["", "Cases not right:\n"] + [f"- {r['variant']}: `{r['note']}`" for r in wrong] + [""]
     if pick(rows, "concurrency", "throughput_qps"):
@@ -454,6 +511,21 @@ def markdown(rows: list[dict], made: list[str], source: Path) -> str:
                     lines.append(f"| {n:,} | {v} | {ms(med(pick(rows, 'row_scale', 'count_total_ms', v, n)))} | "
                                  f"{ms(med(pick(rows, 'row_scale', 'group_by_total_ms', v, n)))} | "
                                  f"{med(pick(rows, 'row_scale', 'count_ms_per_million_rows', v, n)):,.0f} |")
+        lines.append("")
+    if pick(rows, "tenant_scale", "connect_ms"):
+        lines += ["## E14 · Tenant scale\n",
+                  f"The same {med(pick(rows, 'tenant_scale', 'files')):,.0f} KPI files split over more and more tenants, "
+                  "each with its own RustFS user and CRM role. *tenant* = the first tenant's session (public + its "
+                  "zone); *admin* = every zone. Query: count by tenant on bronze, as a user (check, refresh, log).\n",
+                  "| tenants | files each | add a tenant | tenant: open | tenant: views | tenant: query | "
+                  "admin: open | admin: views | admin: query | drift check |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        total = med(pick(rows, "tenant_scale", "files"))
+        for n in sorted({int(r["step"]) for r in pick(rows, "tenant_scale", "connect_ms")}):
+            cell = lambda m, v="": ms(med(pick(rows, "tenant_scale", m, v, n)))
+            lines.append(f"| {n} | {total / n:,.0f} | {cell('add_tenant_ms')} | {cell('connect_ms', 'tenant')} | "
+                         f"{cell('views_ms', 'tenant')} | {cell('query_ms', 'tenant')} | {cell('connect_ms', 'admin')} | "
+                         f"{cell('views_ms', 'admin')} | {cell('query_ms', 'admin')} | {cell('drift_check_ms')} |")
         lines.append("")
     lines += ["## Time per scenario\n", "| scenario | s |", "|---|---:|"]
     lines += [f"| {r['scenario']} | {float(r['value']):,.0f} |" for r in rows if r["metric"] == "scenario_s"]

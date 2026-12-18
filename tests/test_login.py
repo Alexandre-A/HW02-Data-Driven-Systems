@@ -49,6 +49,18 @@ def test_root_key_opens_an_admin_session(nike_key):
         s.close()
 
 
+def test_sign_out_releases_the_leases_and_can_run_twice(nike_key, pg_admin):
+    from lakehouse import leases
+
+    s = login.login("ana", *nike_key)
+    who = leases.holder(s.con)
+    pg_admin.execute("INSERT INTO ops.delta_leases (holder, source, zone, version, expires_at) "
+                     "VALUES (%s, 'kpis', 'nike', 0, now() + interval '10 minutes') ON CONFLICT DO NOTHING", (who,))
+    s.close()
+    s.close()                                     # a double click on Sign out
+    assert pg_admin.execute("SELECT count(*) FROM ops.delta_leases WHERE holder = %s", (who,)).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("who", ["wrong secret", "unknown key", "admin key, wrong secret", "bad username"])
 def test_bad_logins_are_refused(nike_key, who):
     username, key = {

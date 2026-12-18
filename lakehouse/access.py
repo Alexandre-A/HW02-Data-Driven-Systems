@@ -151,6 +151,19 @@ class Session:
                           rows=rows, sources=sources)
 
     def close(self) -> None:
+        """Sign out: drop the Delta leases (vacuum no longer keeps their versions for this session), then
+        close DuckDB, which frees its memory and drops the storage key and the CRM connections with it.
+        Safe to call twice."""
+        from lakehouse import leases
+
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            with ops.connect() as pg:
+                leases.release(pg, leases.holder(self.con))
+        except Exception:           # Postgres down: the leases expire on their own (LEASE_TTL_S)
+            pass
         self.con.close()
 
 
@@ -164,16 +177,27 @@ def _use_key(con: duckdb.DuckDBPyConnection, access_key: str, secret_key: str) -
     )
 
 
-def connect(user: User, credentials: tuple[str, str] | None = None) -> Session:
+def connect(user: User, credentials: tuple[str, str] | None = None, timings: dict | None = None) -> Session:
     """A locked session for `user`. A tenant's user needs the tenant's storage key (access, secret);
-    the admin reads with the key in .env."""
+    the admin reads with the key in .env. `timings`, if given, gets the ms of each step (the benchmark
+    measures what isolation costs with it)."""
     if user.tenant is not None and credentials is None:
         raise ValueError("a tenant's session needs the tenant's storage key")
+    clock = [time.perf_counter()]
+
+    def step(name: str) -> None:
+        now = time.perf_counter()
+        if timings is not None:
+            timings[name] = (now - clock[0]) * 1000
+        clock[0] = now
+
     con = bronze.duck()
     for ext in EXTENSIONS:
         con.execute(f"INSTALL {ext}; LOAD {ext};")
+    step("duckdb")
     if credentials is not None:
         _use_key(con, *credentials)
+    step("storage_key")
     # the CRM login goes in a secret: duckdb_secrets() shows it redacted, while an ATTACH string
     # would show the password in duckdb_databases()
     login = conninfo_to_dict(settings.pg_dsn if user.tenant is None else crm.dsn(user.tenant))
@@ -182,7 +206,10 @@ def connect(user: User, credentials: tuple[str, str] | None = None) -> Session:
                  login["password"]])
     con.execute("ATTACH '' AS crm (TYPE postgres, SECRET crm_login, READ_ONLY)")
     con.execute("CREATE OR REPLACE VIEW silver_campaign_budget AS SELECT * FROM crm.crm.campaign_budget")
+    step("crm")
     session = Session(user, con)
     session._refresh(None)
+    step("views")
     lockdown(con)
+    step("lock")
     return session

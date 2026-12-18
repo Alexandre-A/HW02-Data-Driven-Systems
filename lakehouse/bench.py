@@ -12,6 +12,7 @@
   E11 matching     rename suggestions on a labelled set of schema changes: precision and recall, threshold sweep
   E12 concurrency  1..16 users with open sessions querying gold at once: latency and throughput, threads per session
   E13 row_scale    E1 turned around: 100 files, 30k .. 3M rows, raw and optimized: volume vs number of files
+  E14 tenant_scale the same files over 1..50 tenants: session open, query and drift check as tenants are added
 
 Method. Every query is timed like `lake query`: view (re)build + query, on a fresh DuckDB connection
 (no client cache carried over), REPEAT times; we report medians and the interquartile range. Every
@@ -41,9 +42,9 @@ from types import SimpleNamespace
 from lakehouse import bronze, leases, ops, storage
 from lakehouse.config import settings
 
-RESULTS = Path("bench/results")
+RESULTS = Path(os.getenv("BENCH_RESULTS", "bench/results"))   # BENCH_RESULTS: keep a run apart
 ROOT = f"s3://{settings.bucket}"
-SCENARIOS = ["small_files", "formats", "raw_vs_delta", "consistency", "arrival", "policy", "drift", "layers", "isolation", "matching", "concurrency", "row_scale"]
+SCENARIOS = ["small_files", "formats", "raw_vs_delta", "consistency", "arrival", "policy", "drift", "layers", "isolation", "matching", "concurrency", "row_scale", "tenant_scale"]
 COUNT = "SELECT count(*) FROM {v}"
 GROUP = "SELECT article, sum(views) FROM {v} WHERE views > 1000 GROUP BY 1 ORDER BY 1"
 
@@ -232,8 +233,11 @@ def formats(out, run, quick):
     from lakehouse import drift
     from lakehouse.arrival.watcher import RawFile
 
+    from lakehouse.middleware import compact
+
     plan = [("jsonl", "news", 20, 300), ("csv", "news", 20, 300), ("parquet", "news", 20, 300),
-            ("pdf", "contracts", 3, 100), ("xlsx", "news", 20, 6)]    # Excel over S3 range requests: ~3 s a file
+            ("avro", "news", 20, 300), ("orc", "news", 20, 300), ("xml", "news", 20, 300),
+            ("pdf", "contracts", 3, 100), ("xlsx", "news", 20, 30)]   # Excel over S3 range requests: ~1 s a file
     repeat, tmp = 3, Path(tempfile.mkdtemp(prefix="bench-local-"))
     for fmt, kind, per_file, n in plan:
         n = max(3, n // 3) if quick else n
@@ -272,9 +276,31 @@ def formats(out, run, quick):
                 drift.check(pg, con, ROOT, RawFile(key, "public", source, day, fmt))
                 out("drift_check_ms", round((time.perf_counter() - start) * 1000, 1), "ms", fmt, n, i)
         close(con)
-        per = {v: statistics.median(_per_file(out, fmt, v)) for v in ("s3_range", "s3_whole", "local")}
+        # compacted: whatever the format came in, it is now Parquet in Delta. Same query, same check.
+        con = bronze.duck()
+        try:
+            with ops.connect() as pg:
+                compact.compact(con, pg, ROOT, source, "public", day, storage.delta_options())
+            close(con)
+            runs = []
+            for rep in range(repeat):
+                con = bronze.duck()
+                start = time.perf_counter()
+                bronze.refresh(con, [source])
+                result = con.execute(sql.format(v=f"bronze_{source}")).fetchall()[0]
+                ms = (time.perf_counter() - start) * 1000
+                close(con)
+                if result[0] != expected:
+                    raise AssertionError(f"{fmt}/compacted: count {result[0]} != {expected}")
+                out("total_ms", round(ms, 1), "ms", f"{fmt}:compacted", n, rep)
+                runs.append(ms)
+            out("ms_per_file", round(statistics.median(runs) / n, 3), "ms", f"{fmt}:compacted", n)
+        except Exception as e:                       # recorded, and the other formats still run
+            out("compact_failed", 1, "", fmt, note=f"{type(e).__name__}: {' '.join(str(e).split())[:200]}")
+        per = {v: statistics.median(_per_file(out, fmt, v) or [float("nan")])
+               for v in ("s3_range", "s3_whole", "local", "compacted")}
         out.say(f"{fmt:<8} {n:>3} files, ms/file: S3 range {per['s3_range']:,.1f} · S3 whole {per['s3_whole']:,.1f} · "
-                f"local {per['local']:,.2f}")
+                f"local {per['local']:,.2f} · compacted {per['compacted']:,.2f}")
         cleanup([source])
 
 
@@ -420,7 +446,7 @@ def arrival(out, run, quick):
     with its drift check) and until visible in a query of an open session. Needs `lake watch` running."""
     from datagen.generate import FORMATS
 
-    n, rate = (50, 10) if quick else (200, 20)
+    n, rate = (50, 10) if quick else (1000, 20)
     source, day = f"bench_{run}_arrival", date.today()
 
     def key(i):
@@ -487,6 +513,12 @@ def arrival(out, run, quick):
 # ---------- E6 ----------
 
 def policy(out, run, quick):
+    """E6, repeated (one timeline could be luck): each repetition on its own pair of partitions."""
+    for rep in range(1 if quick else 3):
+        _policy_once(out, f"{run}r{rep}", quick, rep)
+
+
+def _policy_once(out, run, quick, rep):
     """A hot partition (queried every 2 s from an open session) and a cold one (never queried), same size.
     The middleware is off for the first third, then on: the real policy.decide and compact, with
     thresholds lowered for a short run. Expected: hot compacted and fast, cold left alone."""
@@ -500,7 +532,7 @@ def policy(out, run, quick):
     cfg = SimpleNamespace(compact_min_queries=3, compact_min_p95_ms=100, compact_min_files=n // 3,
                           compact_max_avg_kb=1024, compact_quiet_min=0, compact_window_min=2)
     for k, v in vars(cfg).items():
-        out("threshold", v, "", k)
+        out("threshold", v, "", k, rep=rep)
 
     stop, t0, on_at = threading.Event(), time.perf_counter(), seconds / 3
 
@@ -512,7 +544,7 @@ def policy(out, run, quick):
             con.execute(f"SELECT count(*) FROM bronze_{hot}").fetchall()
             ms = (time.perf_counter() - start) * 1000
             monitor.log_query(f"SELECT count(*) FROM bronze_{hot}", ms, True)
-            out("hot_query_ms", round(ms, 1), "ms", "", round(start - t0, 2))
+            out("hot_query_ms", round(ms, 1), "ms", "", round(start - t0, 2), rep)
             time.sleep(2)
         close(con)
 
@@ -526,26 +558,26 @@ def policy(out, run, quick):
                                   datetime.now(timezone.utc)):
                 name = "hot" if d.source == hot else "cold"
                 if name not in said:
-                    out("decision", int(d.compact), "", name, round(now, 2), note=d.why)
+                    out("decision", int(d.compact), "", name, round(now, 2), rep, note=d.why)
                     said.add(name)
                 if d.compact:
                     start = time.perf_counter()
                     with ops.connect() as pg:
                         compact.compact(con, pg, ROOT, d.source, d.zone, d.day, storage.delta_options())
-                    out("compacted", round((time.perf_counter() - start) * 1000), "ms", name, round(start - t0, 2), note=d.why)
+                    out("compacted", round((time.perf_counter() - start) * 1000), "ms", name, round(start - t0, 2), rep, note=d.why)
                     out.say(f"compacted {name} at {start - t0:.0f}s: {d.why}")
         time.sleep(3)
     stop.set()
     thread.join()
     close(con)
-    out("middleware_on_at_s", round(on_at, 1), "s")
+    out("middleware_on_at_s", round(on_at, 1), "s", rep=rep)
     for source, name in ((hot, "hot"), (cold, "cold")):
         views_ms, query_ms, _ = measure(source, COUNT)
         with ops.connect() as pg:
             raw = pg.execute("SELECT count(*) FROM ops.file_registry WHERE source = %s AND status = 'registered'",
                              (source,)).fetchone()[0]
-        out("final_count_ms", round(views_ms + query_ms, 1), "ms", name)
-        out("raw_files_left", raw, "files", name)
+        out("final_count_ms", round(views_ms + query_ms, 1), "ms", name, rep=rep)
+        out("raw_files_left", raw, "files", name, rep=rep)
         out.say(f"{name}: {raw} raw files left, count {views_ms + query_ms:,.0f} ms")
     cleanup([hot, cold])
 
@@ -752,23 +784,25 @@ def _register_private(items, tenant: str, day: date) -> None:
                         [(k, tenant, day, len(b)) for k, b in items])
 
 
-def _drop_tenants(keys: list[str]) -> None:
-    """Everything E10 made: files, registry and schema rows, CRM rows and roles, tenants, query log."""
+def _drop_tenants(keys: list[str], names: tuple[str, ...] = BENCH_TENANTS) -> None:
+    """Everything E10 (or E14) made: files, registry and schema rows, CRM rows and roles, tenants, query log."""
     from lakehouse import crm, tenants
 
-    objs = [o["Key"] for t in BENCH_TENANTS for p in (f"raw/private/tenant_id={t}/", f"optimized/private/tenant_id={t}/")
+    objs = [o["Key"] for t in names for p in (f"raw/private/tenant_id={t}/", f"optimized/private/tenant_id={t}/")
             for o in storage.list_objects(p)] + keys
     for i in range(0, len(objs), 1000):
         _s3().delete_objects(Bucket=settings.bucket,
                              Delete={"Objects": [{"Key": k} for k in objs[i:i + 1000]], "Quiet": True})
     with ops.connect() as pg:
-        zones = list(BENCH_TENANTS)
+        zones = list(names)
         for table in ("file_registry", "delta_tables", "delta_leases", "schemas"):
             pg.execute(f"DELETE FROM ops.{table} WHERE zone = ANY(%s)", (zones,))
         pg.execute("DELETE FROM crm.campaign_budget WHERE tenant_id = ANY(%s)", (zones,))
+        for t in zones:
+            pg.execute("DELETE FROM ops.schema_changes WHERE path LIKE %s", (f"raw/private/tenant_id={t}/%",))
         pg.execute("DELETE FROM ops.query_log WHERE username LIKE 'bench\\_%%'")
         pg.execute("DELETE FROM ops.tenants WHERE tenant_id = ANY(%s)", (zones,))
-    for t in BENCH_TENANTS:
+    for t in names:
         crm.drop_role(t)
         for path, params in (("remove-user", {"accessKey": tenants.access_key(t)}),
                              ("remove-canned-policy", {"name": tenants.access_key(t)})):
@@ -810,31 +844,46 @@ def isolation(out, run, quick):
     fed_q = ("SELECT tenant_id, sum(impressions), sum(budget_eur) FROM gold_fact_campaign_month "
              "WHERE tenant_id IN ('bencha', 'benchb') GROUP BY 1 ORDER BY 1")
     try:
-        # cost: a fresh session per rep, like a new login; the queries run on it
+        # cost: a fresh session per rep, like a new login. access.connect times each of its steps, so the
+        # cost of isolation is split into its parts: the storage key, the CRM through the tenant's role,
+        # the lock. The engine baseline builds the same views over the same zones (bronze, silver, gold of
+        # public + tenant A) with the admin key, no CRM and no lock: the same work minus isolation.
         for variant, user in users.items():
             for rep in range(repeat):
+                steps = {}
                 start = time.perf_counter()
-                s = access.connect(user, credentials=keys[a] if user.tenant else None)
+                s = access.connect(user, credentials=keys[a] if user.tenant else None, timings=steps)
                 out("connect_ms", round((time.perf_counter() - start) * 1000, 1), "ms", variant, "", rep)
+                for name, ms_ in steps.items():
+                    out("connect_step_ms", round(ms_, 1), "ms", variant, name, rep)
                 for name, sql in (("lake", lake_q), ("federated", fed_q)):
-                    res = s.run(sql)
+                    res = s.run(sql)                         # what a user waits for: check, refresh, query, log
                     out("query_ms", round(res.total_ms, 1), "ms", variant, name, rep)
                     seen = {r[0]: r[1] for r in res.rows}
                     if name == "lake" and seen.get(a) != silver_rows[a]:
                         raise AssertionError(f"{variant}: {seen.get(a)} KPI rows of {a}, expected {silver_rows[a]}")
+                start = time.perf_counter()
+                s.con.execute(lake_q).fetchall()            # the query alone, in the locked session
+                out("query_ms", round((time.perf_counter() - start) * 1000, 1), "ms", variant, "lake_exec", rep)
                 s.close()
-        for rep in range(repeat):                            # the same views and query with no access layer
+        for rep in range(repeat):
+            steps, clock = {}, time.perf_counter()
             con = bronze.duck()
+            steps["duckdb"] = (time.perf_counter() - clock) * 1000
+            clock = time.perf_counter()
+            engine = access.Session(users["tenant"], con)    # its zones: public + A, like the tenant's session
+            engine._refresh(None)
+            steps["views"] = (time.perf_counter() - clock) * 1000
+            out("connect_ms", round(sum(steps.values()), 1), "ms", "engine", "", rep,
+                note="same views and zones as the tenant; admin key, no CRM, no lock")
+            for name, ms_ in steps.items():
+                out("connect_step_ms", round(ms_, 1), "ms", "engine", name, rep)
             start = time.perf_counter()
-            bronze.refresh(con, ["kpis"], zones=["public", a])
-            silver.register_silver_views(con)
-            gold.register_gold_views(con)
-            views = time.perf_counter()
-            con.execute(lake_q).fetchall()
-            done = time.perf_counter()
+            rows_ = con.execute(lake_q).fetchall()
+            out("query_ms", round((time.perf_counter() - start) * 1000, 1), "ms", "engine", "lake_exec", rep)
+            if dict(rows_).get(a) != silver_rows[a]:
+                raise AssertionError(f"engine: {dict(rows_).get(a)} KPI rows of {a}, expected {silver_rows[a]}")
             close(con)
-            out("connect_ms", round((views - start) * 1000, 1), "ms", "engine", "", rep, note="kpis views only")
-            out("query_ms", round((done - views) * 1000, 1), "ms", "engine", "lake", rep)
         out.say(f"cost: tenant connect {statistics.median(vals_of(out, 'connect_ms', 'tenant')):,.0f} ms, "
                 f"admin {statistics.median(vals_of(out, 'connect_ms', 'admin')):,.0f} ms")
 
@@ -882,6 +931,72 @@ def isolation(out, run, quick):
         out("files", n, "files per tenant")
     finally:
         _drop_tenants([k for t in files_of for k, _ in files_of[t]])
+
+
+# ---------- E14 ----------
+
+def tenant_scale(out, run, quick):
+    """What multi-tenancy costs as tenants are added: the same 600 KPI files (and the same rows) split over
+    1, 5, 20, 50 tenants, each with its own RustFS user and CRM role. Per level: a tenant's session (its views
+    cover public + its zone only) and the admin's (every zone), open and query, and the drift check of a new
+    file (each zone has its own schema reference). Correct counts are checked, or the level fails."""
+    from lakehouse import access, crm, drift, tenants
+    from lakehouse.access import User
+    from lakehouse.arrival.watcher import RawFile
+
+    total, per_file, repeat = (120, 5, 3) if quick else (600, 5, 5)
+    levels = [1, 5] if quick else [1, 5, 20, 50]
+    day = date.today()
+    lake_q = "SELECT tenant_id, count(*) FROM bronze_kpis GROUP BY 1 ORDER BY 1"
+    for n_tenants in levels:
+        names = tuple(f"bscale{i:02d}" for i in range(n_tenants))
+        _drop_tenants([], names)                              # leftovers of a crashed run
+        keys, files = {}, []
+        try:
+            start = time.perf_counter()
+            for t in names:
+                keys[t] = tenants.add_tenant(t) or tenants.rotate_key(t)
+                crm.ensure_role(t)
+            out("add_tenant_ms", round((time.perf_counter() - start) * 1000 / n_tenants, 1), "ms", "", n_tenants,
+                note="RustFS user + policy, CRM role: per tenant")
+            per_tenant = total // n_tenants
+            rows_of = {}
+            for i, t in enumerate(names):
+                items, _ = _tenant_files(t, per_tenant, per_file, day, seed=100 + i)
+                upload(items)
+                _register_private(items, t, day)
+                files += [k for k, _ in items]
+                rows_of[t] = per_tenant * per_file
+            time.sleep(1)                                     # a new RustFS key can take a moment to work
+            first = names[0]
+            for variant, user, cred in (("tenant", User(f"bench_{first}", first, "analyst"), keys[first]),
+                                        ("admin", User("bench_admin", None, "admin"), None)):
+                for rep in range(repeat):
+                    steps = {}
+                    start = time.perf_counter()
+                    s = access.connect(user, credentials=cred, timings=steps)
+                    out("connect_ms", round((time.perf_counter() - start) * 1000, 1), "ms", variant, n_tenants, rep)
+                    out("views_ms", round(steps["views"], 1), "ms", variant, n_tenants, rep)
+                    res = s.run(lake_q)
+                    out("query_ms", round(res.total_ms, 1), "ms", variant, n_tenants, rep)
+                    s.close()
+                    seen = {r[0]: r[1] for r in res.rows if r[0] in rows_of}
+                    want = {first: rows_of[first]} if variant == "tenant" else rows_of
+                    if seen != want:
+                        raise AssertionError(f"{n_tenants} tenants, {variant}: saw {seen}, expected {want}")
+            con = bronze.duck()
+            with ops.connect() as pg:                         # a new file in the last tenant's zone
+                key = files[-1]
+                start = time.perf_counter()
+                drift.check(pg, con, ROOT, RawFile(key, names[-1], "kpis", day, "jsonl"))
+                out("drift_check_ms", round((time.perf_counter() - start) * 1000, 1), "ms", "", n_tenants)
+            close(con)
+            t_open = statistics.median(vals_of(out, "connect_ms", "tenant", n_tenants))
+            a_open = statistics.median(vals_of(out, "connect_ms", "admin", n_tenants))
+            out.say(f"{n_tenants:>2} tenants x {per_tenant} files: tenant opens in {t_open:,.0f} ms, admin {a_open:,.0f} ms")
+        finally:
+            _drop_tenants(files, names)
+    out("files", total, "files in all")
 
 
 # ---------- E11 ----------
@@ -934,18 +1049,104 @@ MATCH_CASES = [
 ]
 
 
+# More cases, from column names public sources really use (Google Ads, Meta Ads, X, YouTube, NewsAPI,
+# GDELT, Wikimedia) and the renames one sees between their versions and exports. Labelled by us: the
+# truth is what a person would map, not what the matcher can find (synonyms and translations included).
+MATCH_CASES += [
+    ("case / separator", [("publishedAt", V)], [("published_at", V)], {"published_at": "publishedAt"}),
+    ("case / separator", [("viewCount", B)], [("view_count", B)], {"view_count": "viewCount"}),
+    ("case / separator", [("NumMentions", B)], [("num_mentions", B)], {"num_mentions": "NumMentions"}),
+    ("case / separator", [("AvgTone", D)], [("avg_tone", D)], {"avg_tone": "AvgTone"}),
+    ("case / separator", [("SOURCEURL", V)], [("source_url", V)], {"source_url": "SOURCEURL"}),
+    ("case / separator", [("urlToImage", V)], [("url_to_image", V)], {"url_to_image": "urlToImage"}),
+    ("case / separator", [("like_count", B)], [("LikeCount", B)], {"LikeCount": "like_count"}),
+    ("case / separator", [("Actor1Name", V)], [("actor1_name", V)], {"actor1_name": "Actor1Name"}),
+    ("abbreviation", [("average_cpc", D)], [("avg_cpc", D)], {"avg_cpc": "average_cpc"}),
+    ("abbreviation", [("conversions", B)], [("conv", B)], {"conv": "conversions"}),
+    ("abbreviation", [("frequency", D)], [("freq", D)], {"freq": "frequency"}),
+    ("abbreviation", [("description", V)], [("desc", V)], {"desc": "description"}),
+    ("abbreviation", [("timestamp", V)], [("ts", V)], {"ts": "timestamp"}),
+    ("abbreviation", [("quantity", B)], [("qty", B)], {"qty": "quantity"}),
+    ("abbreviation", [("amount", D)], [("amt", D)], {"amt": "amount"}),
+    ("abbreviation", [("number_of_comments", B)], [("num_comments", B)], {"num_comments": "number_of_comments"}),
+    ("prefix / suffix", [("impression_count", B)], [("impressions", B)], {"impressions": "impression_count"}),
+    ("prefix / suffix", [("retweet_count", B)], [("retweets", B)], {"retweets": "retweet_count"}),
+    ("prefix / suffix", [("link_clicks", B)], [("clicks", B)], {"clicks": "link_clicks"}),
+    ("prefix / suffix", [("cost_micros", B)], [("cost", B)], {"cost": "cost_micros"}),
+    ("prefix / suffix", [("reach", B)], [("unique_reach", B)], {"unique_reach": "reach"}),
+    ("prefix / suffix", [("spend", D)], [("spend_eur", D)], {"spend_eur": "spend"}),
+    ("prefix / suffix", [("title", V)], [("title_text", V)], {"title_text": "title"}),
+    ("typo", [("frequency", D)], [("frequncy", D)], {"frequncy": "frequency"}),
+    ("typo", [("description", V)], [("descripton", V)], {"descripton": "description"}),
+    ("typo", [("conversions", B)], [("convertions", B)], {"convertions": "conversions"}),
+    ("typo", [("published_at", V)], [("pubished_at", V)], {"pubished_at": "published_at"}),
+    ("synonym", [("author", V)], [("writer", V)], {"writer": "author"}),
+    ("synonym", [("spend", D)], [("cost", D)], {"cost": "spend"}),
+    ("synonym", [("likes", B)], [("favorites", B)], {"favorites": "likes"}),
+    ("synonym", [("views", B)], [("plays", B)], {"plays": "views"}),
+    ("synonym", [("url", V)], [("link", V)], {"link": "url"}),
+    ("synonym", [("title", V)], [("headline", V)], {"headline": "title"}),
+    ("translation (pt)", [("impressions", B)], [("impressoes", B)], {"impressoes": "impressions"}),
+    ("translation (pt)", [("clicks", B)], [("cliques", B)], {"cliques": "clicks"}),
+    ("translation (pt)", [("date", V)], [("data", V)], {"data": "date"}),
+    ("translation (pt)", [("cost", D)], [("custo", D)], {"custo": "cost"}),
+    ("translation (pt)", [("title", V)], [("titulo", V)], {"titulo": "title"}),
+    ("translation (pt)", [("author", V)], [("autor", V)], {"autor": "author"}),
+    ("translation (pt)", [("reach", B)], [("alcance", B)], {"alcance": "reach"}),
+    ("rename + type change", [("viewCount", V)], [("view_count", B)], {"view_count": "viewCount"}),
+    ("rename + type change", [("cost_micros", B)], [("cost", D)], {"cost": "cost_micros"}),
+    ("rename + type change", [("date", V)], [("event_date", "DATE")], {"event_date": "date"}),
+    ("two at once", [("viewCount", B), ("likeCount", B)], [("view_count", B), ("like_count", B)],
+     {"view_count": "viewCount", "like_count": "likeCount"}),
+    ("two at once", [("clicks", B), ("impressions", B)], [("clicks_total", B), ("impr", B)],
+     {"clicks_total": "clicks", "impr": "impressions"}),
+    ("two at once", [("start_date", V), ("end_date", V)], [("startDate", V), ("endDate", V)],
+     {"startDate": "start_date", "endDate": "end_date"}),
+    ("two at once", [("author", V), ("description", V)], [("author_name", V), ("desc", V)],
+     {"author_name": "author", "desc": "description"}),
+    ("not a rename", [("start_date", V)], [("end_date", V)], {}),
+    ("not a rename", [("views", B)], [("reviews", B)], {}),
+    ("not a rename", [("campaign_id", V)], [("campaign_name", V)], {}),
+    ("not a rename", [("likes", B)], [("shares", B)], {}),
+    ("not a rename", [("comments", B)], [("commenters", B)], {}),
+    ("not a rename", [("title", V)], [("author", V)], {}),
+    ("not a rename", [("description", V)], [("url", V)], {}),
+    ("not a rename", [("country", V)], [("county", V)], {}),
+    ("not a rename", [("cost", D)], [("cpc", D)], {}),
+    ("not a rename", [("clicks", B)], [("click_through_rate", B)], {}),
+    ("not a rename", [("impressions", B)], [("impressions_lost", B)], {}),
+    ("not a rename", [("reach", B)], [("frequency", B)], {}),
+    ("not a rename", [("timestamp", V)], [("timezone", V)], {}),
+    ("not a rename", [("spend", D)], [("budget", D)], {}),
+    ("not a rename", [("article", V)], [("article_url", V)], {}),
+    ("not a rename", [("engagements", B)], [("engaged_users", B)], {}),
+]
+
+
+def _split(cases: list) -> tuple[list, list]:
+    """Half the cases to choose the threshold on, the other half to report it on: within each kind of
+    change, alternately, so both halves have every kind. A threshold tuned and judged on the same cases
+    would look better than it is."""
+    tune, test, seen = [], [], {}
+    for case in cases:
+        k = seen.get(case[0], 0)
+        (tune if k % 2 == 0 else test).append(case)
+        seen[case[0]] = k + 1
+    return tune, test
+
+
 def matching(out, run, quick):
     """Rename suggestions (matching.pairs) on a labelled set of schema changes: renames of every kind and
     unrelated columns swapped. Precision and recall at the threshold in use, and over a sweep of thresholds.
     No stack needed: it is the function the Schema changes page calls on what drift.py recorded."""
     from lakehouse import matching as m
 
-    def score(threshold: float, record: bool) -> tuple[int, int, int, int]:
+    def score(threshold: float, record: bool, cases: list | None = None) -> tuple[int, int, int, int]:
         """(right, wrong, missed, cases with no rename where something was suggested)"""
         right = wrong = missed = false_alarm = 0
         saved, m.THRESHOLD = m.THRESHOLD, threshold
         try:
-            for i, (category, removed, added, truth) in enumerate(MATCH_CASES):
+            for i, (category, removed, added, truth) in enumerate(MATCH_CASES if cases is None else cases):
                 got = {new: (old, s) for new, old, s in m.pairs(removed, added)}
                 ok = sum(1 for new, (old, _) in got.items() if truth.get(new) == old)
                 bad = len(got) - ok
@@ -977,6 +1178,28 @@ def matching(out, run, quick):
         out(metric, value, "", "at_threshold")
     out.say(f"threshold {m.THRESHOLD}: {right}/{renames} renames suggested right, {wrong} wrong, "
             f"{false_alarm} false alarms on unrelated columns")
+
+    # choose a threshold on one half (best F1; on a tie, the higher one), report it on the other half
+    tune, test = _split(MATCH_CASES)
+
+    def prf(cases, t):
+        right, wrong, _, false_alarm = score(t, record=False, cases=cases)
+        total = sum(len(c[3]) for c in cases)
+        p = right / (right + wrong) if right + wrong else 1.0
+        r = right / total if total else 1.0
+        return p, r, (2 * p * r / (p + r) if p + r else 0.0), false_alarm
+
+    sweep = [x / 20 for x in range(4, 20)]
+    chosen = max(sweep, key=lambda t: (round(prf(tune, t)[2], 6), t))
+    for half, cases in (("tune", tune), ("test", test)):
+        for label, t in (("chosen", chosen), ("in_use", m.THRESHOLD)):
+            p, r, f1, fa = prf(cases, t)
+            for metric, value in (("precision", p), ("recall", r), ("f1", f1), ("false_alarms", fa),
+                                  ("cases", len(cases)), ("renames", sum(len(c[3]) for c in cases))):
+                out(metric, round(value, 3), "", f"{half}:{label}", t)
+    p, r, f1, fa = prf(test, chosen)
+    out.say(f"{len(MATCH_CASES)} cases; threshold chosen on {len(tune)} of them: {chosen}; on the other {len(test)}: "
+            f"precision {p:.2f}, recall {r:.2f}, F1 {f1:.2f}, {fa} false alarms")
 
 
 # ---------- E12 ----------
@@ -1082,12 +1305,13 @@ def row_scale(out, run, quick):
         cleanup([source])
 
 
-def vals_of(out, metric: str, variant: str) -> list[float]:
+def vals_of(out, metric: str, variant: str, step=None) -> list[float]:
     """Values written so far in this run (read back from the open CSV)."""
     out.file.flush()
     with open(out.path) as f:
         return [float(r["value"]) for r in csv.DictReader(f)
-                if r["scenario"] == out.scenario and r["metric"] == metric and r["variant"] == variant]
+                if r["scenario"] == out.scenario and r["metric"] == metric and r["variant"] == variant
+                and (step is None or r["step"] == str(step))]
 
 
 def rows_for_day(k: int, base: datetime) -> list[dict]:
@@ -1110,8 +1334,21 @@ def machine(out) -> None:
     for metric, value in [("cpus", os.cpu_count()), ("ram_mb", mem), ("platform", platform.platform()),
                           ("python", platform.python_version()), ("duckdb", duckdb.__version__),
                           ("deltalake", deltalake.__version__), ("s3_endpoint", settings.s3_endpoint),
-                          ("s3_whole_files", settings.s3_whole_files)]:
+                          ("s3_whole_files", settings.s3_whole_files), ("commit", _commit())]:
         out(metric, value)
+
+
+def _commit() -> str:
+    """The code a run measured: git commit, '+changes' if the work tree differs from it."""
+    import subprocess
+
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True,
+                               text=True).stdout.strip()
+        return head + ("+changes" if dirty else "") if head else "unknown"
+    except OSError:
+        return "unknown"
 
 
 def run(only: list[str] | None, quick: bool, keep: bool) -> Path:
