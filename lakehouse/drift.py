@@ -1,7 +1,8 @@
 """Schema drift: notice when a new file's columns differ from what its source used to send.
 
 Each new file's columns (name and type, as DuckDB reads them) are compared with the last accepted
-schema of the same source and format, and each difference is recorded in ops.schema_changes.
+schema of the same zone, source and format (each tenant, and public, has its own reference: one
+brand's change never moves another's), and each difference is recorded in ops.schema_changes.
 
 - added / removed column: accepted on its own. The bronze views read files by column name, so the
   column is NULL where it is missing. The file's schema becomes the new version in ops.schemas.
@@ -36,17 +37,19 @@ def needs_confirmation(changes: list[tuple]) -> bool:
     return any(change == "type" for change, *_ in changes)
 
 
-def _last_schema(pg, source: str, fmt: str):
+def _last_schema(pg, zone: str, source: str, fmt: str):
     return pg.execute(
-        "SELECT version, columns FROM ops.schemas WHERE source = %s AND format = %s ORDER BY version DESC LIMIT 1",
-        (source, fmt),
+        "SELECT version, columns FROM ops.schemas WHERE zone = %s AND source = %s AND format = %s "
+        "ORDER BY version DESC LIMIT 1",
+        (zone, source, fmt),
     ).fetchone()
 
 
-def _accept(pg, source: str, fmt: str, columns: list, path: str) -> None:
-    last = _last_schema(pg, source, fmt)
-    pg.execute("INSERT INTO ops.schemas (source, format, version, columns, first_file) VALUES (%s, %s, %s, %s, %s)",
-               (source, fmt, (last[0] + 1) if last else 1, json.dumps(columns), path))
+def _accept(pg, zone: str, source: str, fmt: str, columns: list, path: str) -> None:
+    last = _last_schema(pg, zone, source, fmt)
+    pg.execute("INSERT INTO ops.schemas (zone, source, format, version, columns, first_file) "
+               "VALUES (%s, %s, %s, %s, %s, %s)",
+               (zone, source, fmt, (last[0] + 1) if last else 1, json.dumps(columns), path))
 
 
 def check(pg, con, root: str, f) -> list[tuple]:
@@ -54,7 +57,7 @@ def check(pg, con, root: str, f) -> list[tuple]:
     its format; the first file sets it. Returns the changes (empty: same schema). If one is a type
     change, the file is now 'pending'."""
     columns = file_schema(con, f.format, f"{root}/{f.path}")
-    last = _last_schema(pg, f.source, f.format)
+    last = _last_schema(pg, f.zone, f.source, f.format)
     changes = diff([tuple(c) for c in last[1]], columns) if last else []
     if last is None or changes:
         with pg.transaction():
@@ -64,13 +67,13 @@ def check(pg, con, root: str, f) -> list[tuple]:
             if needs_confirmation(changes):
                 pg.execute("UPDATE ops.file_registry SET status = 'pending' WHERE path = %s", (f.path,))
             else:
-                _accept(pg, f.source, f.format, columns, f.path)
+                _accept(pg, f.zone, f.source, f.format, columns, f.path)
     return changes
 
 
-def find_pending(pg, name: str) -> tuple[str, str, str]:
-    """(path, source, format) of the pending file whose path or file name is `name`."""
-    rows = pg.execute("SELECT path, source, format FROM ops.file_registry WHERE status = 'pending' "
+def find_pending(pg, name: str) -> tuple[str, str, str, str]:
+    """(path, zone, source, format) of the pending file whose path or file name is `name`."""
+    rows = pg.execute("SELECT path, zone, source, format FROM ops.file_registry WHERE status = 'pending' "
                       "AND (path = %s OR path LIKE %s)", (name, "%/" + name)).fetchall()
     if len(rows) != 1:
         raise KeyError(f"{'no' if not rows else 'more than one'} pending file named {name!r} (see `lake drift pending`)")
@@ -79,10 +82,10 @@ def find_pending(pg, name: str) -> tuple[str, str, str]:
 
 def confirm(pg, con, root: str, name: str, by: str) -> str:
     """Accept a pending file's schema: it is read again, and becomes the schema to compare with."""
-    path, source, fmt = find_pending(pg, name)
+    path, zone, source, fmt = find_pending(pg, name)
     columns = file_schema(con, fmt, f"{root}/{path}")
     with pg.transaction():
-        _accept(pg, source, fmt, columns, path)
+        _accept(pg, zone, source, fmt, columns, path)
         pg.execute("UPDATE ops.file_registry SET status = 'registered' WHERE path = %s", (path,))
         pg.execute("UPDATE ops.schema_changes SET resolution = 'confirmed', resolved_by = %s, resolved_at = now() "
                    "WHERE path = %s", (by, path))
@@ -91,7 +94,7 @@ def confirm(pg, con, root: str, name: str, by: str) -> str:
 
 def reject(pg, name: str, by: str) -> str:
     """Keep a pending file out for good: 'quarantined' (still in raw/, never read)."""
-    path, _, _ = find_pending(pg, name)
+    path, *_ = find_pending(pg, name)
     with pg.transaction():
         pg.execute("UPDATE ops.file_registry SET status = 'quarantined' WHERE path = %s", (path,))
         pg.execute("UPDATE ops.schema_changes SET resolution = 'rejected', resolved_by = %s, resolved_at = now() "

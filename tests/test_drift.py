@@ -86,13 +86,14 @@ def registry(tmp_path):
         pytest.skip("Postgres not reachable")
     source = f"dt{uuid.uuid4().hex[:8]}"
 
-    def add(name, kind=None):
-        key = f"raw/private/tenant_id=nike/{source}/arrival_date=2026-12-18/{name}.csv"
+    def add(name, kind=None, tenant="nike"):
+        zone = "public" if tenant is None else f"private/tenant_id={tenant}"
+        key = f"raw/{zone}/{source}/arrival_date=2026-12-18/{name}.csv"
         (tmp_path / key).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / key).write_bytes(make_file("kpis", "csv", random.Random(1), 3, NOW, "nike", kind))
+        (tmp_path / key).write_bytes(make_file("kpis", "csv", random.Random(1), 3, NOW, tenant or "nike", kind))
         with ops.connect() as pg:
             pg.execute("INSERT INTO ops.file_registry (path, zone, source, arrival_date, size_bytes, etag, format) "
-                       "VALUES (%s, 'nike', %s, '2026-12-18', 1, '', 'csv')", (key, source))
+                       "VALUES (%s, %s, %s, '2026-12-18', 1, '', 'csv')", (key, tenant or "public", source))
         return parse_key(key)
 
     yield add
@@ -134,3 +135,25 @@ def test_type_change_waits_for_confirm_and_reject(registry, tmp_path):
         assert status(typed.path) == "registered"
         again = registry("again", "type")
         assert drift.check(pg, con, root, again) == []                    # the confirmed schema is the reference now
+
+
+def test_each_zone_keeps_its_own_reference_schema(registry, tmp_path):
+    """A tenant's change never moves another zone's reference: drift is per (zone, source, format)."""
+    import psycopg
+
+    from lakehouse import drift
+    from lakehouse.config import settings
+
+    con = duckdb.connect()
+    prepare(con)
+    root = str(tmp_path)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as pg:
+        assert drift.check(pg, con, root, registry("nike_base")) == []
+        assert drift.check(pg, con, root, registry("adidas_first", "add", tenant="adidas")) == []  # its own first file
+        assert drift.check(pg, con, root, registry("nike_same")) == []          # adidas's column is not nike's
+        assert drift.check(pg, con, root, registry("public_first", "type", tenant=None)) == []
+        typed = registry("adidas_typed", "type", tenant="adidas")
+        assert "type" in [c[0] for c in drift.check(pg, con, root, typed)]
+        assert status(typed.path) == "pending"
+        drift.confirm(pg, con, root, "adidas_typed.csv", "test")
+        assert drift.check(pg, con, root, registry("nike_plain")) == []         # adidas's confirm left nike alone

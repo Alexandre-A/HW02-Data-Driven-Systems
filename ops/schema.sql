@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS ops.schemas (
     PRIMARY KEY (source, format, version)
 );
 
+-- Per zone: each tenant (and public) has its own reference schema, so one brand's change never
+-- moves another's. Rows from before the zone column take the zone of the file that set them.
+ALTER TABLE ops.schemas ADD COLUMN IF NOT EXISTS zone TEXT;
+UPDATE ops.schemas s SET zone = r.zone FROM ops.file_registry r WHERE s.zone IS NULL AND r.path = s.first_file;
+UPDATE ops.schemas SET zone = 'public' WHERE zone IS NULL;
+ALTER TABLE ops.schemas ALTER COLUMN zone SET NOT NULL;
+ALTER TABLE ops.schemas DROP CONSTRAINT IF EXISTS schemas_pkey;
+ALTER TABLE ops.schemas ADD PRIMARY KEY (zone, source, format, version);
+
 -- ... and each change, with the file that brought it.
 CREATE TABLE IF NOT EXISTS ops.schema_changes (
     id           BIGSERIAL PRIMARY KEY,
