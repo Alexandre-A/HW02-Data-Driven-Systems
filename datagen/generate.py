@@ -158,10 +158,29 @@ def to_pdf(rows: list[dict]) -> bytes:
 FORMATS = {"jsonl": to_jsonl, "csv": to_csv, "parquet": to_parquet, "xlsx": to_xlsx, "pdf": to_pdf}
 
 
+# ---------- drift: a source changing what it sends ----------
+
+def drift(rows: list[dict], kind: str) -> list[dict]:
+    """The same rows as a source that changed: 'add' a column, 'drop' the last one,
+    or send the first numeric column as text ('type', e.g. 12000 -> "12,000")."""
+    if kind == "add":
+        return [{**r, "channel": "web"} for r in rows]
+    if kind == "drop":
+        last = list(rows[0])[-1]
+        return [{k: v for k, v in r.items() if k != last} for r in rows]
+    if kind == "type":
+        col = next((k for k, v in rows[0].items() if isinstance(v, (int, float))), None)
+        if col is None:
+            raise ValueError("this source has no numeric column to send as text")
+        return [{**r, col: f"{r[col]:,}"} for r in rows]
+    raise ValueError(f"drift is add, drop or type: {kind!r}")
+
+
 def make_file(source: str, fmt: str, rng: random.Random, n_rows: int, now: datetime,
-              tenant: str | None = None) -> bytes:
-    """Rows of `source`, written in format `fmt`."""
-    return FORMATS[fmt](SOURCES[source](rng, n_rows, now, tenant))
+              tenant: str | None = None, drift_kind: str | None = None) -> bytes:
+    """Rows of `source`, written in format `fmt` (optionally with a schema drift)."""
+    rows = SOURCES[source](rng, n_rows, now, tenant)
+    return FORMATS[fmt](drift(rows, drift_kind) if drift_kind else rows)
 
 
 def raw_key(source: str, arrival: datetime, ext: str, rng: random.Random, tenant: str | None = None) -> str:

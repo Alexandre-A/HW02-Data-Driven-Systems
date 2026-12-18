@@ -5,6 +5,10 @@
   fragmented  it has at least COMPACT_MIN_FILES raw files averaging under COMPACT_MAX_AVG_KB  (the brief)
   closed      no new raw file for COMPACT_QUIET_MIN minutes, so we don't compact while files still arrive
 
+and none of its raw files changed a column's type (drift.py). Such a file is first 'pending' (not read
+at all); once an admin confirms it, it is read again, but a Delta table can't take the new type, so
+its partition stays raw (still queryable).
+
 Signals come from ops.query_log (per source) and ops.file_registry (per partition).
 
 Compaction appends to a Delta table, so its partitions fragment too: a Delta partition is optimized
@@ -23,8 +27,10 @@ class Decision:
     why: str
 
 
-def decide(partitions: list[tuple], latency: dict[str, tuple], cfg, now: datetime) -> list[Decision]:
-    """One decision per partition that still has raw files. Pure, so it is easy to test."""
+def decide(partitions: list[tuple], latency: dict[str, tuple], cfg, now: datetime,
+           type_drift: set[tuple] = frozenset()) -> list[Decision]:
+    """One decision per partition that still has raw files. `type_drift`: the (source, zone, day)
+    partitions with a column type change. Pure, so it is easy to test."""
     out = []
     for source, zone, day, files, _total, avg, _compacted, last in partitions:
         if not files:
@@ -38,6 +44,8 @@ def decide(partitions: list[tuple], latency: dict[str, tuple], cfg, now: datetim
             f"avg {avg / 1024:.1f}<{cfg.compact_max_avg_kb:g}KB": avg / 1024 < cfg.compact_max_avg_kb,
             f"quiet {quiet_min:.0f}>={cfg.compact_quiet_min:g}min": quiet_min >= cfg.compact_quiet_min,
         }
+        if (source, zone, day) in type_drift:
+            checks["no type drift"] = False
         why = ", ".join(("" if ok else "NOT ") + text for text, ok in checks.items())
         out.append(Decision(source, zone, day, all(checks.values()), why))
     return out
