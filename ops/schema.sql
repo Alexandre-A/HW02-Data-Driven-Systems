@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS ops.query_log (
     duration_ms DOUBLE PRECISION NOT NULL,
     ok          BOOLEAN NOT NULL
 );
+-- Who ran it (access.py, the app). Empty for `lake query`, which runs with the key in .env.
+ALTER TABLE ops.query_log ADD COLUMN IF NOT EXISTS username TEXT;
+ALTER TABLE ops.query_log ADD COLUMN IF NOT EXISTS tenant   TEXT;   -- NULL: admin
+ALTER TABLE ops.query_log ADD COLUMN IF NOT EXISTS rows     BIGINT;
 
 -- Tenants (brands). Each has its own RustFS user, limited to public data + its own zone.
 -- Only the access key is kept: the secret is handed to the tenant once and lives only in RustFS.

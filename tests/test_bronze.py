@@ -2,6 +2,7 @@ import random
 from datetime import datetime, timezone
 
 import duckdb
+import pytest
 
 from datagen.generate import make_file
 from lakehouse.bronze import prepare, register_bronze_views
@@ -61,3 +62,15 @@ def test_unknown_formats_are_skipped(tmp_path):
     register_bronze_views(con, str(tmp_path),
                           [("misc", "public", "docx", "raw/public/misc/arrival_date=2026-12-16/x.docx", "registered")])
     assert con.execute("SELECT count(*) FROM duckdb_views() WHERE view_name = 'bronze_misc'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("fmt", ["csv", "xlsx"])
+def test_a_quote_in_a_path_stays_inside_its_string(tmp_path, fmt):
+    """Second line of defence, if a strange name ever gets registered: paths are escaped in the SQL."""
+    key = f"raw/private/tenant_id=nike/kpis/arrival_date=2026-12-01/it's.{fmt}"
+    (tmp_path / key).parent.mkdir(parents=True)
+    (tmp_path / key).write_bytes(make_file("kpis", fmt, random.Random(1), 2, datetime.now(timezone.utc), "nike"))
+    con = duckdb.connect()
+    prepare(con)
+    register_bronze_views(con, str(tmp_path), [("kpis", "nike", fmt, key, "registered")])
+    assert con.execute("SELECT count(*), any_value(_source_file) FROM bronze_kpis").fetchone() == (2, f"{tmp_path}/{key}")

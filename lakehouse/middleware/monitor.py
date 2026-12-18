@@ -10,12 +10,18 @@ def sources_in(sql: str) -> list[str]:
     return sorted(set(re.findall(r"\bbronze_(\w+)", sql)))
 
 
-def log_query(sql: str, duration_ms: float, ok: bool) -> None:
+def log_query(sql: str, duration_ms: float, ok: bool, *, username: str | None = None,
+              tenant: str | None = None, rows: int | None = None, sources: list[str] | None = None) -> int:
+    """One row in ops.query_log. Returns its id.
+    `sources` defaults to the bronze views the SQL names; a query on silver or gold names none,
+    so its caller passes the bronze sources behind it (the middleware's latency signal is per source)."""
     with ops.connect() as con:
-        con.execute(
-            "INSERT INTO ops.query_log (sql, sources, duration_ms, ok) VALUES (%s, %s, %s, %s)",
-            (sql, sources_in(sql), duration_ms, ok),
-        )
+        return con.execute(
+            "INSERT INTO ops.query_log (sql, sources, duration_ms, ok, username, tenant, rows) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (sql, sorted(sources) if sources is not None else sources_in(sql), duration_ms, ok,
+             username, tenant, rows),
+        ).fetchone()[0]
 
 
 def timed(fn):

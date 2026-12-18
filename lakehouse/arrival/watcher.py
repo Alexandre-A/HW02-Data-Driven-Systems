@@ -5,6 +5,7 @@ On start, the watcher also does one full scan, to catch files that arrived while
 Nothing is converted or moved: a registered file stays exactly where it landed.
 """
 import json
+import re
 from dataclasses import dataclass
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +13,13 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote_plus
 
 from lakehouse import ops, storage
+
+# The source and the file name are written into the SQL of the bronze views (bronze_<source>, the
+# path in a string), and a tenant chooses both when it uploads into its own zone: names that could
+# break out of that SQL are not registered. The zone is checked by the tenant policy and TENANT.
+SOURCE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
+FILE_NAME = re.compile(r"^\w[\w. -]*$")         # \w: any letter or digit (relatório.xlsx too) and _
+TENANT = re.compile(r"^[a-z][a-z0-9]{1,12}$")      # as lakehouse.tenants.NAME
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,8 @@ def parse_key(key: str) -> RawFile | None:
     else:
         return None
     if not part.startswith("arrival_date=") or not name:
+        return None
+    if not SOURCE.match(source) or not FILE_NAME.match(name) or not (zone == "public" or TENANT.match(zone)):
         return None
     try:
         day = date.fromisoformat(part.removeprefix("arrival_date="))
