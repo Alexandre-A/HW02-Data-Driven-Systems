@@ -128,14 +128,18 @@ def _reachable(root: str, path: str) -> bool:
 
 def check_or_quarantine(pg, con, root: str, f) -> list[tuple]:
     """check(), for a file that just arrived. A file that can't be read, while the storage has it, is
-    quarantined ('platform') and Unreadable raised; any other error is raised as it is, the file untouched."""
-    try:
-        return check(pg, con, root, f)
-    except duckdb.Error as e:
-        if not _reachable(root, f.path):
-            raise
-        quarantine(pg, f.path, "platform")
-        raise Unreadable(f"{f.path}: cannot read it ({' '.join(str(e).split())[:200]})") from e
+    quarantined ('platform') and Unreadable raised; any other error is raised as it is, the file untouched.
+    It is read twice before that: a storage that times out once under load (it answers the HEAD but
+    not the read) must not get a good file quarantined."""
+    for attempt in (1, 2):
+        try:
+            return check(pg, con, root, f)
+        except duckdb.Error as e:
+            if not _reachable(root, f.path):
+                raise
+            if attempt == 2:
+                quarantine(pg, f.path, "platform")
+                raise Unreadable(f"{f.path}: cannot read it ({' '.join(str(e).split())[:200]})") from e
 
 
 def quarantine(pg, path: str, by: str) -> None:

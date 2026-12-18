@@ -303,3 +303,35 @@ def test_a_file_with_rescued_values_compacts_into_delta(tmp_path):
     table = DeltaTable(optimized_uri(str(tmp_path), "nike", "kpis")).to_pyarrow_table()
     assert str(table.schema.field("Impressions").type) == "int64"
     assert table.column("_rescued_data").null_count == 3                  # only the drifted file's rows
+
+
+@pytest.mark.parametrize("fmt, data", [("xml", b"<rows><row><a>1</a></row"), ("orc", b"not an orc file")])
+def test_a_corrupt_xml_or_orc_raises_like_any_unreadable_file(tmp_path, fmt, data):
+    """Our own parsers (XML, ORC) fail like DuckDB's readers do, so check_or_quarantine quarantines them."""
+    path = tmp_path / f"bad.{fmt}"
+    path.write_bytes(data)
+    con = duckdb.connect()
+    prepare(con)
+    with pytest.raises(duckdb.IOException, match="cannot read"):
+        file_schema(con, fmt, str(path))
+
+
+def test_a_file_that_fails_once_is_read_again_not_quarantined(monkeypatch, tmp_path):
+    """A storage timeout on the first read (the HEAD still answers) must not quarantine a good file."""
+    from types import SimpleNamespace
+
+    from lakehouse import drift
+
+    calls, quarantined = [], []
+
+    def flaky(pg, con, root, f):
+        calls.append(1)
+        if len(calls) == 1:
+            raise duckdb.IOException("timed out")
+        return []
+
+    monkeypatch.setattr(drift, "check", flaky)
+    monkeypatch.setattr(drift, "_reachable", lambda root, path: True)
+    monkeypatch.setattr(drift, "quarantine", lambda pg, path, by: quarantined.append(path))
+    assert drift.check_or_quarantine(None, None, str(tmp_path), SimpleNamespace(path="raw/x.csv")) == []
+    assert len(calls) == 2 and quarantined == []

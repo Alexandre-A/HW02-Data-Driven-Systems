@@ -123,17 +123,22 @@ def _read(path: str) -> bytes:
 @lru_cache(maxsize=4096)        # a raw file never changes (a new delivery is a new key)
 def structure(fmt: str, path: str) -> str:
     """from_json's structure for one ORC or XML file: '[{"column": "TYPE", ...}]'.
-    ORC types come from the file's own schema; XML columns are all VARCHAR."""
-    content = _read(path)
-    if fmt == "orc":
-        import pyarrow.orc
+    ORC types come from the file's own schema; XML columns are all VARCHAR.
+    A file that can't be read raises duckdb.IOException, as DuckDB's own readers do, so the caller handles
+    a corrupt XML or ORC like a corrupt CSV (drift.check_or_quarantine quarantines it)."""
+    try:
+        content = _read(path)
+        if fmt == "orc":
+            import pyarrow.orc
 
-        rel = duckdb.connect().from_arrow(pyarrow.orc.ORCFile(io.BytesIO(content)).schema.empty_table())
-        types = {c: str(t) for c, t in zip(rel.columns, rel.types)}
-        nested = re.compile(r"^(STRUCT|MAP|UNION)\(|\[\d*\]$")
-        types = {c: "JSON" if nested.search(t) else t for c, t in types.items()}   # lists, structs: JSON text
-    else:
-        types = {c: "VARCHAR" for row in records(fmt, content) for c in row}
+            rel = duckdb.connect().from_arrow(pyarrow.orc.ORCFile(io.BytesIO(content)).schema.empty_table())
+            types = {c: str(t) for c, t in zip(rel.columns, rel.types)}
+            nested = re.compile(r"^(STRUCT|MAP|UNION)\(|\[\d*\]$")
+            types = {c: "JSON" if nested.search(t) else t for c, t in types.items()}   # lists, structs: JSON text
+        else:
+            types = {c: "VARCHAR" for row in records(fmt, content) for c in row}
+    except Exception as e:      # ParseError (XML), ArrowInvalid/OSError (ORC), a storage error
+        raise duckdb.IOException(f"cannot read {fmt} file {path}: {e}") from e
     return json.dumps([types or {"_empty": "VARCHAR"}])
 
 
