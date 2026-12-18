@@ -27,7 +27,7 @@ def test_diff():
     assert diff(old, [("a", "VARCHAR"), ("b", "VARCHAR")]) == [("type", "a", "BIGINT", "VARCHAR")]
 
 
-@pytest.mark.parametrize("fmt", ["jsonl", "csv", "parquet", "xlsx"])
+@pytest.mark.parametrize("fmt", ["jsonl", "csv", "parquet", "avro", "orc", "xlsx"])
 def test_each_drift_is_detected(tmp_path, fmt):
     base = schema_of(tmp_path, "kpis", fmt)
     assert schema_of(tmp_path, "kpis", fmt) == base                                  # same source: no drift

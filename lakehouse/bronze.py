@@ -4,10 +4,16 @@ A source's view is built from ops.file_registry: one SELECT per format present i
 source, joined with UNION ALL BY NAME. So one source can mix formats (JSON lines and CSV,
 say), and a file in a new format shows up as soon as READERS knows how to read it.
 Partitions the middleware has compacted are read from their Delta table instead.
+
+Formats: JSON (lines), CSV, Parquet and Avro by DuckDB itself; Excel by its extension; PDF, ORC and
+XML parsed by our Python functions at query time (the file is never converted).
 """
 import io
+import json
 import re
 from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
 from urllib.parse import urlparse
 
 import duckdb
@@ -52,14 +58,28 @@ def _pdf(paths: list[str]) -> str:
     return f"SELECT pdf_text(content) AS text, {PATH_COLUMNS} FROM read_blob({_files(paths)})"
 
 
+def _parsed(fmt: str):
+    """Formats DuckDB has no reader for (ORC, XML): DuckDB fetches the bytes and our parsed_json
+    function turns them into rows, at query time, like PDF. The columns and their types (from_json
+    needs them up front) come from the file itself (structure), one SELECT per file."""
+    return lambda paths: " UNION ALL BY NAME ".join(
+        f"SELECT unnest(from_json(parsed_json({_lit(fmt)}, content), {_lit(structure(fmt, p))}), recursive := true), "
+        f"{PATH_COLUMNS} FROM read_blob({_lit(p)})"
+        for p in paths
+    )
+
+
 # file format (extension) -> SQL that reads a list of files of that format
 READERS = {
     "jsonl": _native("read_json"),
     "json": _native("read_json"),
     "csv": _native("read_csv"),
     "parquet": _native("read_parquet"),
+    "avro": _native("read_avro"),
     "xlsx": _xlsx,
     "pdf": _pdf,
+    "orc": _parsed("orc"),
+    "xml": _parsed("xml"),
 }
 
 
@@ -70,10 +90,58 @@ def pdf_text(content: bytes) -> str:
     return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
+def records(fmt: str, content: bytes) -> list[dict]:
+    """The rows of an ORC or XML file.
+
+    XML: each child of the root element is a row; its attributes and child elements are the columns
+    (<sale id="7"><units>3</units></sale> -> {"id": "7", "units": "3"}). XML has no types, so every
+    value stays text, as it came: making it a number is silver's job (values.to_type). Parsed with
+    defusedxml, since tenants upload files (no entity expansion, no external entities)."""
+    if fmt == "orc":
+        import pyarrow.orc
+
+        return pyarrow.orc.ORCFile(io.BytesIO(content)).read().to_pylist()
+    if fmt == "xml":
+        from defusedxml.ElementTree import fromstring
+
+        return [{**row.attrib, **{field.tag: (field.text or "").strip() for field in row}} for row in fromstring(content)]
+    raise ValueError(f"no parser for {fmt!r}")
+
+
+def parsed_json(fmt: str, content: bytes) -> str:
+    """records() as JSON text, for DuckDB's from_json."""
+    return json.dumps(records(fmt, content), default=str, ensure_ascii=False)
+
+
+def _read(path: str) -> bytes:
+    if path.startswith("s3://"):
+        bucket, key = path.removeprefix("s3://").split("/", 1)
+        return storage.s3_client().get_object(Bucket=bucket, Key=key)["Body"].read()
+    return Path(path).read_bytes()
+
+
+@lru_cache(maxsize=4096)        # a raw file never changes (a new delivery is a new key)
+def structure(fmt: str, path: str) -> str:
+    """from_json's structure for one ORC or XML file: '[{"column": "TYPE", ...}]'.
+    ORC types come from the file's own schema; XML columns are all VARCHAR."""
+    content = _read(path)
+    if fmt == "orc":
+        import pyarrow.orc
+
+        rel = duckdb.connect().from_arrow(pyarrow.orc.ORCFile(io.BytesIO(content)).schema.empty_table())
+        types = {c: str(t) for c, t in zip(rel.columns, rel.types)}
+        nested = re.compile(r"^(STRUCT|MAP|UNION)\(|\[\d*\]$")
+        types = {c: "JSON" if nested.search(t) else t for c, t in types.items()}   # lists, structs: JSON text
+    else:
+        types = {c: "VARCHAR" for row in records(fmt, content) for c in row}
+    return json.dumps([types or {"_empty": "VARCHAR"}])
+
+
 def prepare(con: duckdb.DuckDBPyConnection) -> None:
-    """Give a DuckDB connection the readers bronze needs (Excel extension, pdf_text)."""
-    con.execute("INSTALL excel; LOAD excel;")
+    """Give a DuckDB connection the readers bronze needs (Excel and Avro extensions, pdf_text, parsed_json)."""
+    con.execute("INSTALL excel; LOAD excel; INSTALL avro; LOAD avro;")
     con.create_function("pdf_text", pdf_text, [BLOB], VARCHAR)
+    con.create_function("parsed_json", parsed_json, [VARCHAR, BLOB], VARCHAR)
 
 
 def read_files_sql(files: list[tuple[str, str]]) -> str:

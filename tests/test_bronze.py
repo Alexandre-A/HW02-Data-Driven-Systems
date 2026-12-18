@@ -74,3 +74,29 @@ def test_a_quote_in_a_path_stays_inside_its_string(tmp_path, fmt):
     prepare(con)
     register_bronze_views(con, str(tmp_path), [("kpis", "nike", fmt, key, "registered")])
     assert con.execute("SELECT count(*), any_value(_source_file) FROM bronze_kpis").fetchone() == (2, f"{tmp_path}/{key}")
+
+
+def test_avro_orc_and_xml_are_read_as_they_arrived(tmp_path):
+    con = lake(tmp_path, [("kpis", "avro", "nike"), ("kpis", "orc", "nike"), ("kpis", "xml", "nike")])
+    rows = con.execute("SELECT regexp_extract(_source_file, '[.](\\w+)$', 1) AS fmt, count(*), "
+                       "count(Athlete), any_value(tenant_id) FROM bronze_kpis GROUP BY 1 ORDER BY 1").fetchall()
+    assert rows == [("avro", 2, 2, "nike"), ("orc", 2, 2, "nike"), ("xml", 2, 2, "nike")]
+    # ORC keeps its own types; XML only has text
+    from lakehouse.bronze import structure
+    orc, xml = (next(tmp_path.rglob(f"*.{f}")) for f in ("orc", "xml"))
+    assert '"Impressions": "BIGINT"' in structure("orc", str(orc))
+    assert '"Impressions": "VARCHAR"' in structure("xml", str(xml))
+
+
+def test_xml_rows_take_attributes_and_child_elements(tmp_path):
+    from lakehouse.bronze import records
+    xml = b'<sales><sale id="7"><units>3</units><store> Porto </store></sale><sale id="8"><units>1</units></sale></sales>'
+    assert records("xml", xml) == [{"id": "7", "units": "3", "store": "Porto"}, {"id": "8", "units": "1"}]
+
+
+def test_xml_entities_are_refused():
+    from defusedxml import EntitiesForbidden
+    from lakehouse.bronze import records
+    bomb = b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa">]><r><row><x>&a;</x></row></r>'
+    with pytest.raises(EntitiesForbidden):
+        records("xml", bomb)

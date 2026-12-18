@@ -25,7 +25,7 @@ def up() -> None:
 @app.command()
 def datagen(
     source: str = typer.Argument(..., help="One of: news, pageviews, kpis, contracts."),
-    fmt: str = typer.Option("jsonl", "--format", help="One of: jsonl, csv, parquet, xlsx, pdf."),
+    fmt: str = typer.Option("jsonl", "--format", help="One of: jsonl, csv, parquet, avro, orc, xml, xlsx, pdf."),
     files: int = typer.Option(1, help="How many files to drop."),
     rows: int = typer.Option(20, help="Rows per file."),
     tenant: str = typer.Option(None, help="Tenant for private sources (default: every tenant)."),
@@ -49,6 +49,24 @@ def datagen(
             key = generate.raw_key(source, now, fmt, rng, t)
             storage.put_bytes(key, generate.make_file(source, fmt, rng, rows, now, t, drift))
             typer.echo(key)
+
+
+@app.command()
+def api(
+    url: str = typer.Argument(..., help="e.g. a Wikimedia pageviews URL (JSON)."),
+    source: str = typer.Option(..., help="Source name: the bronze view is bronze_<source>."),
+    tenant: str = typer.Option(None, help="Store in this tenant's private zone (default: public)."),
+    every: float = typer.Option(0, help="Fetch again every N seconds (0: once)."),
+) -> None:
+    """Fetch an API response into raw/, as it came (JSON, CSV or XML). The watcher registers it."""
+    from lakehouse.arrival import api as api_source
+
+    if every > 0:
+        api_source.poll(url, source, every, tenant, log=typer.echo)
+    try:
+        typer.echo(api_source.fetch(url, source, tenant))
+    except api_source.ApiRefused as e:
+        raise typer.Exit(f"REFUSED: {e}")
 
 
 @app.command()

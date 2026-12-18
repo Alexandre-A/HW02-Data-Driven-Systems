@@ -54,10 +54,12 @@ Run as `uv run lake …`, or just `lake …` after `source .venv/bin/activate`.
 | `lake middleware run [--once] [--dry-run]` | Compacts, optimizes and vacuums automatically, by the policy below. |
 | `lake tenants add T` / `key T` / `list` | Creates a tenant; its secret goes to the clipboard (`--show` prints it). `key` rotates it. Admin only. |
 | `lake bench run [--quick] [--only S]` / `report` / `clean` | Benchmarks E1–E7 (~15 min; `--quick` ~4), results and charts in `bench/results/`. |
+| `lake api URL --source S [--tenant T] [--every N]` | Fetches an API response into `raw/` as it came (JSON, CSV or XML, by Content-Type); `--every` polls. |
 | `lake whoami` | Who the key in `.env` is: admin, or which tenant. `query` and `shell` say it too. |
 
 Sources: `news`, `pageviews` (public); `kpis`, `contracts` (private, per tenant: `nike`, `adidas`).
-Formats: `jsonl`, `csv`, `parquet`, `xlsx`, `pdf`.
+Formats: `jsonl`, `json`, `csv`, `parquet`, `avro`, `orc`, `xml`, `xlsx`, `pdf`. Other sources: the CRM in
+Postgres (a relational DB, attached by DuckDB) and HTTP APIs (`lake api`).
 
 ## How it works
 
@@ -75,13 +77,24 @@ each format has its reader (`lakehouse/bronze.py`, `READERS`):
 
 | Format | Read by |
 |---|---|
-| jsonl, json, csv, parquet | DuckDB directly, many files at once |
+| jsonl, json, csv, parquet, avro | DuckDB directly, many files at once (Avro: the `avro` extension) |
 | xlsx | DuckDB's `read_xlsx`, one file at a time |
 | pdf | DuckDB fetches the bytes (`read_blob`); our `pdf_text()` parses them at query time |
+| orc, xml | Same: `parsed_json()` turns the bytes into rows at query time (pyarrow for ORC; defusedxml for XML: each child of the root is a row, its attributes and child elements the columns, all text) |
 
 Every view adds `arrival_date`, `tenant_id` (NULL for public data), `visibility` and
 `_source_file` (always the original file in `raw/`). Schemas are **read, not stored**: columns
 are the union of all files' columns (`UNION ALL BY NAME`).
+
+An API is one more way files arrive: `lake api` stores the response as a file in `raw/`, and from there
+it is like any other. The app's Upload page takes a URL too (*From: API URL*), stored in the user's own
+zone with their own key; there only public internet addresses are fetched, so a tenant cannot reach the
+platform's own services. For example, real Wikipedia pageviews:
+
+```bash
+uv run lake api "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/Cristiano_Ronaldo/daily/20261201/20261210" --source wiki_views
+uv run lake query "SELECT i.article, i.timestamp, i.views FROM (SELECT unnest(items) AS i FROM bronze_wiki_views)"
+```
 
 Query times shown (and logged to `ops.query_log`) include building the views, because opening
 every raw file to learn its columns is part of what reading raw files costs:

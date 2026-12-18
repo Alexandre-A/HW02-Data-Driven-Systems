@@ -14,7 +14,7 @@ NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
 def test_compacted_partition_reads_the_same_rows_from_delta(tmp_path):
     root, rng = str(tmp_path), random.Random(3)
     files = []
-    for i, fmt in enumerate(["jsonl"] * 5 + ["csv", "parquet"]):
+    for i, fmt in enumerate(["jsonl", "jsonl", "avro", "orc", "xml", "csv", "parquet"]):
         key = f"raw/public/news/arrival_date=2026-12-16/f{i}.{fmt}"
         (tmp_path / key).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / key).write_bytes(make_file("news", fmt, rng, 3, NOW))
@@ -25,7 +25,7 @@ def test_compacted_partition_reads_the_same_rows_from_delta(tmp_path):
     register_bronze_views(con, root, files)
     before = con.execute("SELECT count(*), count(DISTINCT _source_file) FROM bronze_news").fetchall()[0]
 
-    # compact the first 6 files; the parquet one stays raw
+    # compact the first 6 files, every format but parquet, which stays raw
     version = write_delta(con, root, "news", "public", [(f, k) for _, _, f, k, _ in files[:6]])
     after_files = [(s, z, f, k, "compacted" if i < 6 else st) for i, (s, z, f, k, st) in enumerate(files)]
 

@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from lakehouse import activity, catalog, dashboard, login, matching, schema_review, upload
+from lakehouse.arrival import api
 from lakehouse.access import QueryRefused
 
 st.set_page_config(page_title="Lakehouse", layout="wide")
@@ -119,21 +120,37 @@ def upload_page(session) -> None:
     known = sorted({f.get("source") for f in catalog.files(user, st.session_state.get("credentials"))} - {None} | {"kpis", "contracts", "news", "pageviews"})
     choice = st.selectbox("Source", known + ["(new source)"])
     source = st.text_input("New source name", placeholder="e.g. sales") if choice == "(new source)" else choice
-    f = st.file_uploader("File", type=sorted(upload.READERS))
-    if st.button("Upload", type="primary", disabled=f is None):
+    how = st.radio("From", ["File", "API URL"], horizontal=True)
+    if how == "File":
+        f = st.file_uploader("File", type=sorted(upload.READERS))
+        if not st.button("Upload", type="primary", disabled=f is None):
+            return
+        name, data = f.name, f.getvalue()
+    else:
+        url = st.text_input("URL", placeholder="https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
+                                               "en.wikipedia/all-access/user/Lionel_Messi/daily/20261201/20261210")
+        st.caption("The response is stored as it came (JSON, CSV or XML, by its Content-Type), like a file.")
+        if not st.button("Fetch", type="primary", disabled=not url):
+            return
         try:
-            stored = upload.upload(user, st.session_state.get("credentials"), source, f.name, f.getvalue())
-        except upload.UploadRefused as e:
+            fmt, data = api.get(url.strip(), public_only=True)
+        except api.ApiRefused as e:
             st.error(str(e))
             return
-        st.success(f"Stored and registered: {stored.path}")
-        if stored.changes:
-            listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
-            rescued = "".join(f"\n- `{col}` stays {typ}: {total - fit} of {total} values kept as they came "
-                              f"(`_rescued_data`), silver reads {ok} of {total}" for col, typ, total, fit, ok in stored.rescued)
-            st.info("Its columns differ from what this source sent before (accepted; missing columns read as "
-                    "empty):\n\n" + listed + (f"\n\nSent with another type:{rescued}" if rescued else ""))
-        st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
+        name = f"{source or 'api'}.{fmt}"
+    try:
+        stored = upload.upload(user, st.session_state.get("credentials"), source, name, data)
+    except upload.UploadRefused as e:
+        st.error(str(e))
+        return
+    st.success(f"Stored and registered: {stored.path}")
+    if stored.changes:
+        listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
+        rescued = "".join(f"\n- `{col}` stays {typ}: {total - fit} of {total} values kept as they came "
+                          f"(`_rescued_data`), silver reads {ok} of {total}" for col, typ, total, fit, ok in stored.rescued)
+        st.info("Its columns differ from what this source sent before (accepted; missing columns read as "
+                "empty):\n\n" + listed + (f"\n\nSent with another type:{rescued}" if rescued else ""))
+    st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
 
 
 SERIES = ["#257de0", "#f47230", "#00b894"]       # categorical slots 1-3: colourblind-safe as a set
