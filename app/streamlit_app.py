@@ -129,6 +129,7 @@ def upload_page(session) -> None:
     if how == "File":
         f = st.file_uploader("File", type=sorted(upload.READERS))
         if not st.button("Upload", type="primary", disabled=f is None):
+            _show_last_upload(user)
             return
         name, data = f.name, f.getvalue()
     else:
@@ -136,6 +137,7 @@ def upload_page(session) -> None:
                                                "en.wikipedia/all-access/user/Lionel_Messi/daily/20261201/20261210")
         st.caption("The response is stored as it came (JSON, CSV or XML, by its Content-Type), like a file.")
         if not st.button("Fetch", type="primary", disabled=not url):
+            _show_last_upload(user)
             return
         try:
             fmt, data = api.get(url.strip(), public_only=True)
@@ -148,6 +150,16 @@ def upload_page(session) -> None:
     except upload.UploadRefused as e:
         st.error(str(e))
         return
+    # drawn again so the sidebar counts this file's decisions too (it is drawn before the upload runs)
+    st.session_state.last_upload = stored
+    st.rerun()
+
+
+def _show_last_upload(user) -> None:
+    """What the last upload stored, once, right after it: its changes and what it needs decided."""
+    stored = st.session_state.pop("last_upload", None)
+    if stored is None:
+        return
     st.success(f"Stored and registered: {stored.path}")
     if stored.changes:
         listed = "\n".join(f"- {c} `{col}`" + (f": {o} → {n}" if o and n else "") for c, col, o, n in stored.changes)
@@ -155,6 +167,15 @@ def upload_page(session) -> None:
                           f"(`_rescued_data`), silver reads {ok} of {total}" for col, typ, total, fit, ok in stored.rescued)
         st.info("Its columns differ from what this source sent before (accepted; missing columns read as "
                 "empty):\n\n" + listed + (f"\n\nSent with another type:{rescued}" if rescued else ""))
+    waiting = matching.to_decide(user, stored.path)
+    if waiting:
+        lines = "\n".join(
+            f"- `{d['from_name']}` looks like `{d['to_name']}` renamed ({d['confidence']:.0%})" if d["kind"] == "rename"
+            else f"- `{d['missing']}` is gone and nothing replaces it for sure"
+            for d in waiting)
+        st.warning("**This file needs a decision.** Until it is taken, these columns are empty in silver and gold "
+                   "for this file:\n\n" + lines)
+        st.button("Review in Schema changes →", type="primary", on_click=go_to, args=("Schema changes",))
     st.caption(f"Query it: SELECT * FROM bronze_{stored.source} WHERE _source_file LIKE '%{stored.path}'")
 
 
@@ -316,6 +337,19 @@ PAGES = {"Query": query_page, "Dashboard": dashboard_page, "Catalog": catalog_pa
 ADMIN_PAGES = {"Activity"}
 
 
+def go_to(page: str) -> None:
+    """Switch the sidebar page (a button callback: it runs before the page is drawn again)."""
+    st.session_state.page = page
+
+
+def waiting_count(user) -> int:
+    """Decisions waiting in the user's zone, shown next to Schema changes in the sidebar."""
+    try:
+        return len(matching.to_decide(user))
+    except PermissionError:          # a user who decides for no zone
+        return 0
+
+
 def main() -> None:
     _setup()
     session = st.session_state.get("session")
@@ -326,7 +360,9 @@ def main() -> None:
     with st.sidebar:
         st.markdown(f"**{user.username}**  \n{user.role}" + (f" · {user.tenant}" if user.tenant else " · all tenants"))
         pages = [p for p in PAGES if p not in ADMIN_PAGES or user.tenant is None]
-        page = st.radio("Page", pages)
+        waiting = waiting_count(user)
+        page = st.radio("Page", pages, key="page",
+                        format_func=lambda p: f"{p} ({waiting})" if p == "Schema changes" and waiting else p)
         if st.button("Sign out"):
             sign_out()
     PAGES[page](session)

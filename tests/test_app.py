@@ -105,7 +105,7 @@ def test_admin_has_an_activity_page_with_the_latest_queries(app):
 
 def test_admin_has_a_schema_changes_page(app):
     _sign_in(app, "admin", os.environ["RUSTFS_ROOT_USER"], os.environ["RUSTFS_ROOT_PASSWORD"])
-    assert "Schema changes" in app.sidebar.radio[0].options
+    assert any(o.startswith("Schema changes") for o in app.sidebar.radio[0].options)   # with "(n)" when decisions wait
     app.sidebar.radio[0].set_value("Schema changes").run()
     assert not app.exception and not app.error
     assert not any("Pending" in s.value for s in app.subheader)        # no decision on type changes any more

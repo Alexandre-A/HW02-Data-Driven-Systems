@@ -157,6 +157,15 @@ def dismiss(user: User, zone: str, source: str, column: str) -> None:
     decide(user, zone, source, GONE + column, column, False)
 
 
+def to_decide(user: User, path: str | None = None) -> list[dict]:
+    """Decisions waiting in the user's zone (every zone for the admin): renames to confirm (kind 'rename')
+    and needed columns a file dropped (kind 'missing'). With `path`, only that file's: the upload page
+    shows them right after the upload, the sidebar counts them all. Until each is decided, the column
+    it is about is empty in silver for that file."""
+    waiting = [dict(s, kind="rename") for s in suggestions(user)] + [dict(m, kind="missing") for m in unmatched(user)]
+    return [d for d in waiting if path is None or d["path"] == path]
+
+
 def mappings(zones: list[str] | None) -> list[tuple[str, str, str, str]]:
     """Accepted renames (zone, source, new name, old name) of `zones` (None: all), for silver."""
     with ops.connect() as pg:

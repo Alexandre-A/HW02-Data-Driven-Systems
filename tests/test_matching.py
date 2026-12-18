@@ -210,3 +210,28 @@ def test_a_mapped_column_that_disappears_is_asked_about_too(views_instead):
     add("reach", {"Athlete": "RCS", "Month": "2027-01", "Reach": 7, "Campaign": "C"})
     assert [(m["missing"], m["becomes"], m["file"]) for m in matching.unmatched(owner)] \
         == [("Views", "impressions", "reach.csv")]
+
+
+# ---------- what a file (or a zone) needs decided: for the upload page and the sidebar ----------
+
+@pytest.mark.integration
+def test_a_renamed_file_needs_its_rename_decided_and_the_first_file_nothing(renamed):
+    path = f"raw/private/tenant_id=nike/{renamed}/arrival_date=2026-12-18/"
+    assert [(d["kind"], d["from_name"], d["to_name"]) for d in matching.to_decide(NIKE, path + "renamed.csv")] \
+        == [("rename", "Imps", "Impressions")]
+    assert matching.to_decide(NIKE, path + "base.csv") == []
+
+
+@pytest.mark.integration
+def test_a_file_that_drops_a_needed_column_needs_a_choice(views_instead):
+    zone, owner, add = views_instead
+    path = f"raw/private/tenant_id={zone}/kpis/arrival_date=2026-12-18/views.csv"
+    assert [(d["kind"], d["missing"]) for d in matching.to_decide(owner, path)] == [("missing", "Impressions")]
+    assert len(matching.to_decide(owner)) == 1                                   # the zone's count, for the sidebar
+
+
+@pytest.mark.integration
+def test_once_decided_nothing_is_left_to_decide(views_instead):
+    zone, owner, add = views_instead
+    matching.decide(owner, zone, "kpis", "Views", "Impressions", True)
+    assert matching.to_decide(owner) == []
